@@ -177,6 +177,13 @@ code { color: var(--red-soft); background: #0d0d0d; border: 1px solid var(--line
 .step .sn { color: #888; }
 .step .sd { color: #ccc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job-error { margin-top: 8px; color: var(--red-soft); white-space: pre-wrap; border-left: 2px solid var(--red); padding-left: 10px; }
+.job-output { margin: 4px 0; max-height: 260px; overflow: auto; color: #9a9a9a; font-size: 11px; white-space: pre-wrap; word-break: break-all; border-left: 2px solid var(--line); padding-left: 10px; }
+.yml { margin: 0; padding: 14px 16px; max-height: 520px; overflow: auto; color: #cfcfcf; white-space: pre; }
+.group td { color: #666; font-size: 11px; padding-top: 14px; }
+.group a { color: #aaa; text-decoration: none; }
+.group a:hover { color: var(--red); }
+.tbl td.svc { padding-left: 32px; }
+.tag { display: inline-block; border: 1px solid var(--line); color: #888; font-size: 10px; padding: 0 5px; margin-left: 6px; vertical-align: 1px; }
 
 .logs {
   height: 360px; overflow: auto; padding: 12px 16px; margin: 0; white-space: pre-wrap; word-break: break-all;

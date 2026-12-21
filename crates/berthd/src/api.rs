@@ -71,10 +71,12 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/jobs/{id}", get(get_job))
         .route("/api/events", get(events))
         .merge(crate::account_api::routes())
+        .merge(crate::projects_api::routes())
         .route(
             "/api/{*rest}",
             get(not_found)
                 .post(not_found)
+                .put(not_found)
                 .delete(not_found)
                 .patch(not_found),
         )
@@ -137,7 +139,7 @@ async fn get_app(
     Path(name): Path<String>,
 ) -> Result<Response, Failure> {
     p.require(Perm::Read)?;
-    Ok(Json(ctx.engine.view(&name).await?).into_response())
+    Ok(Json(ctx.engine.app_view(&name).await?).into_response())
 }
 
 #[derive(Serialize)]

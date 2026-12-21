@@ -3,18 +3,20 @@ use std::collections::{BTreeMap, HashMap};
 use bollard::container::LogOutput;
 use bollard::errors::Error as BollardError;
 use bollard::models::{
-    ContainerCreateBody, ContainerSummaryStateEnum, HostConfig, PortBinding, RestartPolicy,
-    RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerSummaryStateEnum, EndpointSettings, HostConfig,
+    NetworkCreateRequest, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{
-    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
-    LogsOptionsBuilder, RemoveContainerOptionsBuilder, StopContainerOptionsBuilder,
+    BuildImageOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
+    InspectImageOptions, InspectNetworkOptions, ListContainersOptionsBuilder, ListVolumesOptions,
+    LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveVolumeOptions,
+    StopContainerOptionsBuilder,
 };
 use futures_util::{StreamExt, TryStreamExt};
 
 use crate::{
-    ContainerInfo, ContainerSpec, ContainerState, LABEL_MANAGED, LogLine, LogStream, LogStreamBox,
-    Result, Runtime, RuntimeError, RuntimeInfo, normalize_image,
+    BuildRequest, ContainerInfo, ContainerSpec, ContainerState, LABEL_MANAGED, LogLine, LogStream,
+    LogStreamBox, Result, Runtime, RuntimeError, RuntimeInfo, normalize_image,
 };
 
 #[derive(Clone)]
@@ -171,13 +173,38 @@ impl Runtime for Docker {
             );
             host_config.port_bindings = Some(bindings);
         }
+        if !spec.mounts.is_empty() {
+            host_config.binds = Some(
+                spec.mounts
+                    .iter()
+                    .map(|(vol, path)| format!("{vol}:{path}"))
+                    .collect(),
+            );
+        }
+        host_config.memory = spec.memory;
+        host_config.nano_cpus = spec.nano_cpus;
+        let mut networking = None;
+        if let Some(net) = &spec.network {
+            host_config.network_mode = Some(net.name.clone());
+            networking = Some(NetworkingConfig {
+                endpoints_config: Some(HashMap::from([(
+                    net.name.clone(),
+                    EndpointSettings {
+                        aliases: Some(vec![net.alias.clone()]),
+                        ..Default::default()
+                    },
+                )])),
+            });
+        }
 
         let body = ContainerCreateBody {
             image: Some(normalize_image(&spec.image)),
             env: Some(spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
             labels: Some(labels),
+            cmd: spec.command.clone(),
             exposed_ports: exposed,
             host_config: Some(host_config),
+            networking_config: networking,
             ..Default::default()
         };
         let opts = CreateContainerOptionsBuilder::default()
@@ -251,5 +278,124 @@ impl Runtime for Docker {
                 }
             });
         Box::pin(stream)
+    }
+
+    async fn image_id(&self, image: &str) -> Result<Option<String>> {
+        match self
+            .client()?
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+            .map_err(map_err)
+        {
+            Ok(i) => Ok(i.id),
+            Err(RuntimeError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn build(&self, req: BuildRequest, log: &(dyn Fn(&str) + Send + Sync)) -> Result<String> {
+        let args: HashMap<String, String> = req.args.into_iter().collect();
+        let opts = BuildImageOptionsBuilder::default()
+            .dockerfile(&req.dockerfile)
+            .t(&req.tag)
+            .rm(true)
+            .forcerm(true)
+            .buildargs(&args)
+            .build();
+        let client = self.client()?;
+        let mut stream = client.build_image(
+            opts,
+            None,
+            Some(bollard::body_full(bytes::Bytes::from(req.context))),
+        );
+        let mut partial = String::new();
+        let mut built = None;
+        while let Some(item) = stream.next().await {
+            let info = item.map_err(map_err)?;
+            if let Some(id) = info.aux.and_then(|a| a.id) {
+                built = Some(id);
+            }
+            if let Some(detail) = info.error_detail {
+                return Err(RuntimeError::Failed(
+                    detail.message.unwrap_or_else(|| "build failed".into()),
+                ));
+            }
+            let text = info.stream.or(info.status).unwrap_or_default();
+            partial.push_str(&text);
+            while let Some(i) = partial.find('\n') {
+                let line: String = partial.drain(..=i).collect();
+                let line = line.trim_end();
+                if !line.is_empty() {
+                    log(line);
+                }
+            }
+        }
+        if !partial.trim().is_empty() {
+            log(partial.trim_end());
+        }
+        // The tag can move if another build of the same app finishes first; the stream's id cannot.
+        if let Some(id) = built {
+            return Ok(id);
+        }
+        self.image_id(&req.tag)
+            .await?
+            .ok_or_else(|| RuntimeError::Failed("the build finished without an image".into()))
+    }
+
+    async fn ensure_network(&self, name: &str) -> Result<()> {
+        let client = self.client()?;
+        match client
+            .inspect_network(name, None::<InspectNetworkOptions>)
+            .await
+            .map_err(map_err)
+        {
+            Ok(_) => return Ok(()),
+            Err(RuntimeError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        client
+            .create_network(NetworkCreateRequest {
+                name: name.to_owned(),
+                driver: Some("bridge".into()),
+                labels: Some(HashMap::from([(
+                    LABEL_MANAGED.to_owned(),
+                    "true".to_owned(),
+                )])),
+                ..Default::default()
+            })
+            .await
+            .map(|_| ())
+            .map_err(map_err)
+    }
+
+    async fn remove_network(&self, name: &str) -> Result<()> {
+        ignore_not_found(self.client()?.remove_network(name).await.map_err(map_err))
+    }
+
+    async fn remove_volume(&self, name: &str) -> Result<()> {
+        ignore_not_found(
+            self.client()?
+                .remove_volume(name, None::<RemoveVolumeOptions>)
+                .await
+                .map_err(map_err),
+        )
+    }
+
+    async fn volumes(&self, prefix: &str) -> Result<Vec<String>> {
+        let filters = HashMap::from([("name".to_owned(), vec![prefix.to_owned()])]);
+        let res = self
+            .client()?
+            .list_volumes(Some(ListVolumesOptions {
+                filters: Some(filters),
+            }))
+            .await
+            .map_err(map_err)?;
+        Ok(res
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| v.name)
+            .filter(|n| n.starts_with(prefix))
+            .collect())
     }
 }

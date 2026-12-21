@@ -20,7 +20,28 @@ export type App = {
   status: string;
   container: string | null;
   url: string | null;
+  project: string | null;
+  service: string | null;
+  expose: "local" | "internal";
+  command?: string[];
+  volumes: Record<string, string>;
+  secrets: string[];
+  health?: { http: string; timeout: number };
+  memory?: number;
+  cpus?: number;
+  built: boolean;
 };
+
+export type Project = {
+  name: string;
+  file?: string;
+  updated_by: string;
+  created_at: number;
+  updated_at: number;
+  apps: App[];
+};
+
+export type SecretMeta = { key: string; updated_by: string; updated_at: number };
 
 export type Step = { name: string; detail: string; state: "running" | "ok" | "failed" };
 
@@ -28,8 +49,10 @@ export type Job = {
   id: number;
   app: string;
   action: string;
-  state: "running" | "ok" | "failed";
+  state: "queued" | "running" | "ok" | "failed";
   steps: Step[];
+  output?: string[];
+  output_lines?: number;
   error: string | null;
   started_at: number;
   finished_at: number | null;
@@ -107,6 +130,15 @@ export const api = {
   action: (name: string, action: "start" | "stop" | "restart") =>
     call<{ job: number }>("POST", `/api/apps/${encodeURIComponent(name)}/${action}`),
   remove: (name: string) => call<{ job: number }>("DELETE", `/api/apps/${encodeURIComponent(name)}`),
+  projects: () => call<Project[]>("GET", "/api/projects"),
+  project: (name: string) => call<Project>("GET", `/api/projects/${encodeURIComponent(name)}`),
+  down: (name: string, volumes: boolean) =>
+    call<{ jobs: { app: string; job: number }[] }>("DELETE", `/api/projects/${encodeURIComponent(name)}?volumes=${volumes}`),
+  secrets: (scope: string) => call<SecretMeta[]>("GET", `/api/secrets/${encodeURIComponent(scope)}`),
+  setSecret: (scope: string, key: string, value: string) =>
+    call<null>("PUT", `/api/secrets/${encodeURIComponent(scope)}/${encodeURIComponent(key)}`, { value }),
+  removeSecret: (scope: string, key: string) =>
+    call<null>("DELETE", `/api/secrets/${encodeURIComponent(scope)}/${encodeURIComponent(key)}`),
 
   state: () => call<AuthState>("GET", "/api/auth/state"),
   setup: (b: { email: string; name?: string; password: string }) => call<{ user: User }>("POST", "/api/auth/setup", b),

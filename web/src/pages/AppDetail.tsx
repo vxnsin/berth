@@ -65,7 +65,7 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
     job: (j) => {
       if (j.app !== name) return;
       setJob((cur) => (!cur || j.id >= cur.id ? j : cur));
-      if (j.state !== "running") app.refresh();
+      if (j.state !== "running" && j.state !== "queued") app.refresh();
     },
   });
 
@@ -98,18 +98,25 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
     }
   };
 
-  const busy = job?.state === "running";
+  const busy = job?.state === "running" || job?.state === "queued";
+  const inProject = !!app.data?.project;
 
   return (
     <>
       <section className="ph">
         <div className="path">
-          <span className="r">~</span>/<Link to="/">harbor</Link>/{name}
+          <span className="r">~</span>/<Link to="/">harbor</Link>/
+          {app.data?.project && (
+            <>
+              <Link to={`/projects/${app.data.project}`}>{app.data.project}</Link>/
+            </>
+          )}
+          {app.data?.service ?? name}
         </div>
         <h1 className="gl">
           {name} {a && <Status value={a.status} />}
         </h1>
-        {a && <p className="lead">{a.image}</p>}
+        {a && <p className="lead">{a.built ? "built from source" : a.image}</p>}
       </section>
 
       {app.error && !a && <div className="r">{app.error}</div>}
@@ -132,13 +139,16 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
                 <button className="btn" disabled={busy || a.desired === "stopped"} onClick={() => run(() => api.action(name, "restart"))}>
                   restart
                 </button>
-                <Link to={`/apps/new?from=${name}`} className="btn">
-                  edit
-                </Link>
+                {!inProject && (
+                  <Link to={`/apps/new?from=${name}`} className="btn">
+                    edit
+                  </Link>
+                )}
               </>
             )}
             <span className="spacer" />
-            {!can("delete") ? null : confirmDelete ? (
+            {inProject && <span className="d">part of {a.project}: change it in berth.yml</span>}
+            {!can("delete") || inProject ? null : confirmDelete ? (
               <>
                 <span className="r">delete {name} and its container?</span>
                 <button className="btn danger" onClick={remove}>
@@ -173,8 +183,68 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
                 </div>
                 <div>
                   <dt>port</dt>
-                  <dd>{a.port ? <>{a.port} <span className="d">→ 127.0.0.1:{a.host_port}</span></> : <span className="d">none</span>}</dd>
+                  <dd>
+                    {a.port ? (
+                      <>
+                        {a.port}
+                        {a.host_port && <span className="d"> → 127.0.0.1:{a.host_port}</span>}
+                      </>
+                    ) : (
+                      <span className="d">none</span>
+                    )}
+                  </dd>
                 </div>
+                {a.expose === "internal" && (
+                  <div>
+                    <dt>reach</dt>
+                    <dd className="m">
+                      {a.service}
+                      {a.port ? `:${a.port}` : ""} <span className="d">from other services of {a.project}</span>
+                    </dd>
+                  </div>
+                )}
+                {a.command && (
+                  <div>
+                    <dt>command</dt>
+                    <dd className="m wrap">{a.command.join(" ")}</dd>
+                  </div>
+                )}
+                {a.health && (
+                  <div>
+                    <dt>health</dt>
+                    <dd className="m">
+                      GET {a.health.http} <span className="d">within {a.health.timeout}s</span>
+                    </dd>
+                  </div>
+                )}
+                {(a.memory || a.cpus) && (
+                  <div>
+                    <dt>limits</dt>
+                    <dd className="m">
+                      {a.memory ? `${Math.round(a.memory / 1048576)} MiB` : ""}
+                      {a.memory && a.cpus ? " · " : ""}
+                      {a.cpus ? `${a.cpus} cpu` : ""}
+                    </dd>
+                  </div>
+                )}
+                {Object.keys(a.volumes).length > 0 && (
+                  <div>
+                    <dt>volumes</dt>
+                    <dd>
+                      {Object.entries(a.volumes).map(([v, path]) => (
+                        <div key={v} className="m">
+                          <span className="p">{v}</span> <span className="d">→</span> {path}
+                        </div>
+                      ))}
+                    </dd>
+                  </div>
+                )}
+                {a.secrets.length > 0 && (
+                  <div>
+                    <dt>secrets</dt>
+                    <dd className="m">{a.secrets.join(", ")}</dd>
+                  </div>
+                )}
                 <div>
                   <dt>container</dt>
                   <dd className="m">{a.container ?? <span className="d">none</span>}</dd>

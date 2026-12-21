@@ -119,6 +119,44 @@ impl Client {
         Self::finish(self.auth(self.agent.patch(self.url(path))).send_json(body))
     }
 
+    fn finish_empty(res: Result<Response<ureq::Body>, ureq::Error>) -> Result<(), CallError> {
+        let mut res = res.map_err(|e| CallError::Unreachable(e.to_string()))?;
+        let status = res.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let body = res.body_mut().read_to_string().unwrap_or_default();
+        Err(error_of(status, &body))
+    }
+
+    pub fn put<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T, CallError> {
+        Self::finish(self.auth(self.agent.put(self.url(path))).send_json(body))
+    }
+
+    pub fn put_empty(&self, path: &str, body: &Value) -> Result<(), CallError> {
+        Self::finish_empty(self.auth(self.agent.put(self.url(path))).send_json(body))
+    }
+
+    pub fn delete_empty(&self, path: &str) -> Result<(), CallError> {
+        Self::finish_empty(self.auth(self.agent.delete(self.url(path))).call())
+    }
+
+    pub fn post_tar<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        tar: Vec<u8>,
+    ) -> Result<T, CallError> {
+        let mut req = self.auth(self.agent.post(self.url(path)));
+        for (k, v) in query {
+            req = req.query(*k, *v);
+        }
+        Self::finish(
+            req.header("content-type", "application/x-tar")
+                .send(&tar[..]),
+        )
+    }
+
     pub fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T, CallError> {
         Self::finish(self.auth(self.agent.delete(self.url(path))).call())
     }

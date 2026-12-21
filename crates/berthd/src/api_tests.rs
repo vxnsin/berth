@@ -26,7 +26,11 @@ enum Auth<'a> {
 
 fn app_from(peer: [u8; 4]) -> Router {
     let store = Store::memory();
-    let engine = Arc::new(Engine::new(Docker::connect(), store.clone()));
+    let engine = Arc::new(Engine::new(
+        Docker::connect(),
+        store.clone(),
+        crate::vault::Vault::ephemeral(),
+    ));
     let ctx = Arc::new(Ctx {
         engine,
         started: Instant::now(),
@@ -509,4 +513,187 @@ async fn two_factor_sign_in() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn secrets_and_projects_respect_roles() {
+    let app = app();
+    let owner = setup_owner(&app).await;
+    let viewer = invite_and_join(&app, &owner, "viewer", "viewer@berth.test").await;
+    let dev = invite_and_join(&app, &owner, "developer", "dev@berth.test").await;
+    let secret = json!({ "value": "hunter22" });
+
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        "/api/secrets/shop/API_KEY",
+        Some(secret.clone()),
+        Auth::Cookie(&viewer),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        "/api/secrets/shop/API_KEY",
+        Some(secret),
+        Auth::Cookie(&dev),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        "/api/secrets/shop/1BAD",
+        Some(json!({ "value": "x" })),
+        Auth::Cookie(&dev),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, list, _) = call(
+        &app,
+        "GET",
+        "/api/secrets/shop",
+        None,
+        Auth::Cookie(&viewer),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list[0]["key"], "API_KEY");
+    assert_eq!(list[0]["updated_by"], "dev@berth.test");
+    assert!(
+        !list.to_string().contains("hunter22"),
+        "values never leave berthd"
+    );
+
+    let bad = json!({ "file": "schema: 1\nname: shop\nservices:\n  web:\n    image: nginx\n    prot: 80\n" });
+    let (status, body, _) = call(
+        &app,
+        "PUT",
+        "/api/projects/shop",
+        Some(bad),
+        Auth::Cookie(&dev),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"].as_str().unwrap().starts_with("line 6:"),
+        "{body}"
+    );
+
+    let other = json!({ "file": "schema: 1\nname: other\nservices:\n  web:\n    image: nginx\n" });
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        "/api/projects/shop",
+        Some(other),
+        Auth::Cookie(&dev),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, _) = call(
+        &app,
+        "DELETE",
+        "/api/projects/shop",
+        None,
+        Auth::Cookie(&viewer),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(
+        &app,
+        "DELETE",
+        "/api/projects/shop",
+        None,
+        Auth::Cookie(&dev),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/builds?project=shop&service=web",
+        None,
+        Auth::Cookie(&dev),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "an empty context is refused"
+    );
+
+    let (status, audit, _) = call(
+        &app,
+        "GET",
+        "/api/audit?action=secret",
+        None,
+        Auth::Bearer(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(audit[0]["action"], "secret.set");
+    assert_eq!(audit[0]["detail"], "API_KEY");
+}
+
+#[tokio::test]
+async fn removing_services_needs_the_delete_scope() {
+    let app = app();
+    let owner = setup_owner(&app).await;
+    let (status, made, _) = call(
+        &app,
+        "POST",
+        "/api/tokens",
+        Some(json!({ "name": "ci", "scopes": ["read", "deploy"] })),
+        Auth::Bearer(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let deploy = made["token"].as_str().unwrap().to_owned();
+
+    let both = json!({ "file": "schema: 1\nname: duo\nservices:\n  a:\n    image: nginx\n  b:\n    image: nginx\n" });
+    let only_a = json!({ "file": "schema: 1\nname: duo\nservices:\n  a:\n    image: nginx\n" });
+    let (status, body, _) = call(
+        &app,
+        "PUT",
+        "/api/projects/duo",
+        Some(both.clone()),
+        Auth::Bearer(&deploy),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        "/api/projects/duo",
+        Some(both),
+        Auth::Bearer(&deploy),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "an unchanged file needs no delete scope"
+    );
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        "/api/projects/duo",
+        Some(only_a.clone()),
+        Auth::Bearer(&deploy),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "dropping b removes an app");
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        "/api/projects/duo",
+        Some(only_a),
+        Auth::Bearer(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
 }

@@ -13,7 +13,9 @@ app_url=http://127.0.0.1:18080
 
 cleanup() {
   pkill -f "$bin/berthd" || true
-  docker rm -f berth-web berth-broken >/dev/null 2>&1 || true
+  docker rm -f berth-web berth-broken berth-hello-web berth-hello-api >/dev/null 2>&1 || true
+  docker volume rm berth-hello_data >/dev/null 2>&1 || true
+  docker network rm berth-hello >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -104,5 +106,54 @@ audit=$("$berth" audit --action app)
 echo "$audit"
 grep -q "app.deploy" <<<"$audit" || fail "no app.deploy in the audit log"
 grep -q "app.delete" <<<"$audit" || fail "no app.delete in the audit log"
+
+say "berth.yml: validate catches mistakes"
+"$berth" validate examples/hello
+printf 'schema: 1\nname: bad\nservices:\n  web:\n    image: nginx\n    prot: 80\n' >"$BERTH_DATA/bad.yml"
+if out=$("$berth" validate -f "$BERTH_DATA/bad.yml" 2>&1); then fail "validate accepted an unknown field"; fi
+echo "$out"
+grep -q "bad.yml:6:5: .*unknown field \`prot\`" <<<"$out" || fail "validate did not point at line 6"
+
+say "berth up needs the secret first"
+if out=$("$berth" up examples/hello 2>&1); then fail "up worked without the TOKEN secret"; fi
+grep -q "berth secrets set hello TOKEN" <<<"$out" || fail "up did not name the missing secret"
+printf 'first-token' | "$berth" secrets set hello TOKEN
+"$berth" secrets hello | grep -q TOKEN || fail "secret not listed"
+
+say "berth up builds and deploys"
+"$berth" up examples/hello
+hello_url=$("$berth" ls | awk '$1 == "hello-web" { print $NF }')
+[[ $hello_url == http://* ]] || fail "hello-web has no address"
+curl -fsS "$hello_url" | grep -q "Hello from berth" || fail "hello-web does not serve the greeting"
+
+say "services reach each other by name, internal ones publish nothing"
+docker exec berth-hello-web wget -qO- http://api | grep -q "Name: api" || fail "web cannot reach api by name"
+[ -z "$(docker port berth-hello-api)" ] || fail "internal api publishes a port"
+
+say "secret and limits reach the container"
+[ "$(docker exec berth-hello-web printenv TOKEN)" = first-token ] || fail "TOKEN is not in the container"
+[ "$(docker inspect -f '{{.HostConfig.Memory}}' berth-hello-web)" = 67108864 ] || fail "memory limit not set"
+
+say "up again changes nothing"
+before=$(docker inspect -f '{{.Id}}' berth-hello-web)
+"$berth" up examples/hello
+[ "$(docker inspect -f '{{.Id}}' berth-hello-web)" = "$before" ] || fail "unchanged up replaced the container"
+
+say "a new secret value replaces the container and keeps the volume"
+docker exec berth-hello-web sh -c 'echo kept > /data/note'
+printf 'second-token' | "$berth" secrets set hello TOKEN
+"$berth" up examples/hello
+[ "$(docker inspect -f '{{.Id}}' berth-hello-web)" != "$before" ] || fail "new secret did not replace the container"
+[ "$(docker exec berth-hello-web printenv TOKEN)" = second-token ] || fail "TOKEN was not updated"
+[ "$(docker exec berth-hello-web cat /data/note)" = kept ] || fail "the volume lost its data"
+
+say "project apps are changed through berth.yml"
+if "$berth" rm hello-web 2>/dev/null; then fail "rm removed a project app"; fi
+
+say "down --volumes removes everything"
+"$berth" down hello --volumes
+[ -z "$(docker ps -aq --filter label=berth.managed=true)" ] || fail "containers left after down"
+if docker volume inspect berth-hello_data >/dev/null 2>&1; then fail "volume left after down --volumes"; fi
+if docker network inspect berth-hello >/dev/null 2>&1; then fail "network left after down"; fi
 
 say "ok"

@@ -77,7 +77,7 @@ fn span(secs: i64) -> String {
     }
 }
 
-fn ago(ts: i64) -> String {
+pub(crate) fn ago(ts: i64) -> String {
     format!("{} ago", span(now() - ts))
 }
 
@@ -143,7 +143,7 @@ fn remember(client: &mut Client, user: &User, token: String) -> Out {
     Ok(())
 }
 
-fn flag(args: &[String], name: &str) -> Result<Option<String>, Fail> {
+pub(crate) fn flag(args: &[String], name: &str) -> Result<Option<String>, Fail> {
     let mut i = 0;
     while i < args.len() {
         if args[i] == name {
