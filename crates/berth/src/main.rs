@@ -53,6 +53,7 @@ struct Step {
 
 #[derive(Deserialize)]
 struct Job {
+    app: String,
     action: String,
     state: String,
     steps: Vec<Step>,
@@ -311,7 +312,9 @@ fn follow(client: &Client, id: u64) -> Out {
         match job.state.as_str() {
             "running" => sleep(Duration::from_millis(250)),
             "ok" => {
-                if job.steps.is_empty() {
+                if job.steps.is_empty() && job.action == "delete" {
+                    println!("  deleted {}", job.app);
+                } else if job.steps.is_empty() {
                     println!("  nothing to change");
                 } else {
                     println!(

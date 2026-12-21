@@ -30,7 +30,7 @@ export function Status({ value }: { value: string }) {
 export function JobView({ job }: { job: Job }) {
   return (
     <div className="job">
-      {job.steps.length === 0 && job.state === "ok" && <div className="step d">nothing to change</div>}
+      {job.steps.length === 0 && job.state === "ok" && <div className="step d">{job.action === "delete" ? "deleted" : "nothing to change"}</div>}
       {job.steps.map((s, i) => (
         <div key={i} className="step">
           <span className="sn">{s.name}</span>
