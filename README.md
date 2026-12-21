@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-berth runs containers on your own machine and keeps them running. You tell it which image to run, and berth pulls it, starts it, publishes its port on localhost and puts it back if the container goes missing. `berthd` is the control plane, a single Rust binary with the dashboard built in. `berth` is the command line. Containers run on Docker. Everyone signs in, and what they may do depends on their role.
+berth runs containers on your own machine and keeps them running. You tell it which image to run, or describe a whole project in a `berth.yml`, and berth builds or pulls the images, starts the containers, publishes their ports on localhost and puts them back if a container goes missing. `berthd` is the control plane, a single Rust binary with the dashboard built in. `berth` is the command line. Containers run on Docker. Everyone signs in, and what they may do depends on their role.
 
 <p align="center">
   <img src="assets/dashboard.png" alt="The berth dashboard" width="900">
@@ -53,6 +53,64 @@ Ports are published on `127.0.0.1` only. Without `--host-port`, berth picks a fr
 
 Every change runs as a job with steps (`pull`, `create`, `start`, `check`). The CLI prints them as they finish, and the dashboard shows them live. If a container exits during `check`, the job fails and shows its last log lines.
 
+## Projects with berth.yml
+
+A project is a `berth.yml` next to your code. It lists services, each with an image or a Dockerfile to build:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/vxnsin/berth/main/schema/berth.schema.json
+schema: 1
+name: notes
+services:
+  web:
+    build: .
+    port: 8080
+    health: { http: /health }
+    secrets: [SESSION_KEY]
+    volumes: { data: /app/data }
+    depends_on: [db]
+  db:
+    image: postgres:17
+    port: 5432
+    expose: internal
+    secrets: [POSTGRES_PASSWORD]
+    volumes: { pg: /var/lib/postgresql/data }
+```
+
+```console
+$ berth secrets set notes POSTGRES_PASSWORD
+  value for POSTGRES_PASSWORD:
+$ berth secrets set notes SESSION_KEY
+  value for SESSION_KEY:
+$ berth up
+
+build notes-web
+  context    14 files, 38.2 KiB                 ok
+  │ Step 1/4 : FROM python:3.13-slim
+  │ ...
+  │ Successfully tagged berth/notes-web:latest
+  build      Dockerfile                         ok
+
+deploy notes-db
+  pull       postgres:17                        ok
+  create     berth-notes-db                     ok
+  start      berth-notes-db                     ok
+  check      container keeps running            ok
+
+deploy notes-web
+  image      5f1c3a9e0b7d                       ok
+  create     berth-notes-web                    ok
+  start      127.0.0.1:20001                    ok
+  check      container keeps running            ok
+  health     GET 127.0.0.1:20001/health         ok
+
+notes is up
+```
+
+The services share a network, so `web` reaches the database at `db:5432`. `expose: internal` keeps a service off the host entirely. Secrets are stored encrypted in berthd and never appear in berth.yml or in the API. `berth up` builds and deploys the services in `depends_on` order, removes services that left the file and leaves unchanged ones alone. `berth down notes` removes the project and keeps its volumes unless you add `--volumes`.
+
+[docs/berth-yml.md](docs/berth-yml.md) describes every field, and [examples/hello](examples/hello) is a small project to try. `berth validate` checks a file and names the line of each mistake. Editors with the YAML language server read [schema/berth.schema.json](schema/berth.schema.json) for completion.
+
 ## Accounts
 
 The first account is created on the machine `berthd` runs on, by `berth init --local` or the setup page in the dashboard. It becomes the owner. Everyone after that joins through an invite link.
@@ -61,8 +119,8 @@ The first account is created on the machine `berthd` runs on, by `berth init --l
 | --- | --- |
 | owner | everything, including making or removing other owners |
 | admin | invite people, change roles below owner, read the audit log, revoke anyone's token |
-| developer | deploy, start, stop, restart and delete apps, read logs |
-| viewer | see apps and jobs |
+| developer | deploy, start, stop, restart and delete apps, run `berth up` and `down`, set secrets, read logs |
+| viewer | see apps, projects, jobs and the names of secrets |
 
 There is always at least one owner. Passwords need 10 characters and are stored as Argon2id hashes. After five wrong sign-ins for an email or address, berthd waits 15 seconds before the next try, and twice as long after every further miss, up to 15 minutes.
 
@@ -72,7 +130,7 @@ The dashboard keeps you signed in with an `HttpOnly`, `SameSite=Strict` cookie t
 
 The CLI and scripts use API tokens. A token has scopes (`read`, `deploy`, `delete`, `admin`) and an optional expiry. It can never do more than its owner's role allows, and a token can only create tokens with its own scopes or fewer. `berth login` creates one for this machine and saves it in `~/.config/berth/cli.json` (`%APPDATA%\berth` on Windows, `~/Library/Application Support/berth` on macOS). berthd only stores a SHA-256 of each token, session and invite.
 
-The audit log records sign-ins, failed sign-ins, deploys, start and stop, deletes, role changes, invites and tokens, with who did it, how (dashboard or which token) and from which address.
+The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and `down`, start and stop, deletes, secret changes, role changes, invites and tokens, with who did it, how (dashboard or which token) and from which address.
 
 ## Commands
 
@@ -84,6 +142,10 @@ The audit log records sign-ins, failed sign-ins, deploys, start and stop, delete
 | `berth status` | `berthd` version, data directory and Docker engine |
 | `berth deploy <name> --image <image>` | create or update an app and run it. Options: `--port <n>`, `--host-port <n>`, `-e KEY=VALUE` (repeatable) |
 | `berth ls` | apps with status and address |
+| `berth validate [folder]` | check a berth.yml (`-f <file>` for another name) and print `file:line:column` for each problem |
+| `berth up [folder]` | build and deploy the project in berth.yml, printing build output and every step |
+| `berth down <project>` | remove a project's apps and network, `--volumes` for its volumes too |
+| `berth secrets <project>` | names of a project's secrets. `set <project> <KEY>` asks for the value or reads it from stdin (`--value <v>` also works), `rm <project> <KEY>` |
 | `berth start`, `stop`, `restart <name>` | change whether an app runs |
 | `berth rm <name>` | delete an app and its container |
 | `berth logs <name>` | container output, `-f` to follow, `--tail <n>` for more or less history |
@@ -96,7 +158,7 @@ The audit log records sign-ins, failed sign-ins, deploys, start and stop, delete
 
 ## Dashboard
 
-Open the address `berthd` listens on and sign in. The overview shows `berthd`, the Docker engine and all apps. Each app has a page with its address, environment, the latest job and live logs, plus start, stop, restart, edit and delete. "new app" deploys an image from the browser. Buttons your role does not allow are hidden. Under your name you change your profile and password, turn on two-factor sign-in, see your sessions and manage your tokens. Admins also get "team" (people, roles, invite links, all tokens) and "audit".
+Open the address `berthd` listens on and sign in. The overview shows `berthd`, the Docker engine and all apps, with the services of each project grouped under it. A project page shows its services, its berth.yml and its secrets, where you can set or remove values, and takes the project down. Each app has a page with its address, environment, volumes, limits, the latest job with build output and live logs, plus start, stop, restart, edit and delete. Apps of a project are changed through berth.yml, so they have no edit or delete. "new app" deploys an image from the browser. Buttons your role does not allow are hidden. Under your name you change your profile and password, turn on two-factor sign-in, see your sessions and manage your tokens. Admins also get "team" (people, roles, invite links, all tokens) and "audit".
 
 The look (black, red, JetBrains Mono, pixel tiles) lives in `web/src/theme.css`. The tile letters are in `web/src/glyphs.json`, and `node scripts/wordmark.mjs` renders the wordmark and icons in `assets/` from them.
 
@@ -110,6 +172,8 @@ berthd --listen 127.0.0.1:7070 --data /path/to/data
 | --- | --- | --- |
 | `--listen <addr>` | `BERTH_LISTEN` | `127.0.0.1:7070` |
 | `--data <dir>` | `BERTH_DATA` | `~/.local/share/berth`, `~/Library/Application Support/berth` on macOS, `%LOCALAPPDATA%\berth` on Windows |
+
+The data directory holds `berth.db` and `secrets.key`, the key that encrypts secrets (ChaCha20-Poly1305). Back them up together: secrets cannot be read without the key.
 
 berthd speaks plain HTTP. On anything but a loopback address it warns at startup, because passwords and tokens would cross the network unencrypted; put a TLS proxy in front first. Docker is found through `DOCKER_HOST`, otherwise the local socket or named pipe.
 
@@ -128,7 +192,13 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `GET`, `DELETE` | `/api/apps/{name}` | one app, or delete it |
 | `POST` | `/api/apps/{name}/start`, `stop`, `restart` | |
 | `GET` | `/api/apps/{name}/logs?follow=true&tail=200` | container output as a text stream |
-| `GET` | `/api/jobs`, `/api/jobs/{id}` | recent jobs and their steps |
+| `POST` | `/api/builds?project=&service=&dockerfile=&args=` | a tar of the build context as the body (up to 512 MiB); answers `202` with the build job, whose `output` holds the build log |
+| `GET` | `/api/projects`, `/api/projects/{name}` | projects with their apps, one project with its berth.yml |
+| `PUT` | `/api/projects/{name}` | `{"file", "builds": {"web": <job id>}}` validates the file and deploys it; answers `202` with one job per service |
+| `DELETE` | `/api/projects/{name}?volumes=true` | take a project down |
+| `GET` | `/api/secrets/{project}` | secret names, who set them and when |
+| `PUT`, `DELETE` | `/api/secrets/{project}/{key}` | `{"value"}` sets a secret, `DELETE` removes it |
+| `GET` | `/api/jobs`, `/api/jobs/{id}` | recent jobs, their steps and build output |
 | `GET` | `/api/events` | server-sent events: `apps` when something changed, `job` on every job update |
 | `PATCH` | `/api/account` | your name and email |
 | `POST` | `/api/account/password`, `/api/account/totp/{setup,enable,disable}` | password and two-factor sign-in (dashboard sessions only) |

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import type { Job } from "./api";
 
 export function Box({ title, right, className, children }: { title: string; right?: ReactNode; className?: string; children: ReactNode }) {
@@ -27,6 +27,19 @@ export function Status({ value }: { value: string }) {
   return <span className={`status ${STATUS_CLASS[value] ?? "p"}`}>{value}</span>;
 }
 
+function JobOutput({ lines }: { lines: string[] }) {
+  const ref = useRef<HTMLPreElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [lines]);
+  return (
+    <pre ref={ref} className="job-output">
+      {lines.join("\n")}
+    </pre>
+  );
+}
+
 export function JobView({ job }: { job: Job }) {
   return (
     <div className="job">
@@ -46,7 +59,9 @@ export function JobView({ job }: { job: Job }) {
           </span>
         </div>
       ))}
-      {job.state === "running" && job.steps.length === 0 && (
+      {job.state === "queued" && <div className="step d">waiting for the job before it</div>}
+      {!!job.output?.length && <JobOutput lines={job.output} />}
+      {job.state === "running" && job.steps.length === 0 && !job.output?.length && (
         <div className="step p">
           starting<span className="cur">_</span>
         </div>

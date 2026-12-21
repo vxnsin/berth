@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/vxnsin/berth/main/schema/berth.schema.json
+schema: 1
+name: hello
+services:
+  web:
+    build: .
+    port: 8080
+    health: { http: / }
+    env:
+      GREETING: Hello from berth
+    secrets: [TOKEN]
+    volumes:
+      data: /data
+    depends_on: [api]
+    resources: { memory: 64m, cpus: 0.5 }
+  api:
+    image: traefik/whoami
+    port: 80
+    expose: internal
+    env:
+      WHOAMI_NAME: api

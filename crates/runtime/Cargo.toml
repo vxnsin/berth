@@ -9,4 +9,5 @@ rust-version.workspace = true
 
 [dependencies]
 bollard = "0.22"
+bytes = "1"
 futures-util = "0.3"

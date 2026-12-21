@@ -17,7 +17,9 @@ mod api_tests;
 mod auth;
 mod crypto;
 mod engine;
+mod projects_api;
 mod store;
+mod vault;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const TARGET: &str = env!("BERTH_TARGET");
@@ -58,7 +60,14 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let engine = Arc::new(engine::Engine::new(Docker::connect(), store.clone()));
+    let vault = match vault::Vault::open(&opts.data_dir) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("berthd: cannot open the secrets key: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let engine = Arc::new(engine::Engine::new(Docker::connect(), store.clone(), vault));
 
     let bg = engine.clone();
     tokio::spawn(async move {

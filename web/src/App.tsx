@@ -3,6 +3,7 @@ import { useEvents } from "./api";
 import { AuthGate, useMe } from "./auth";
 import { Account } from "./pages/Account";
 import { AppDetail } from "./pages/AppDetail";
+import { ProjectDetail } from "./pages/ProjectDetail";
 import { NewApp } from "./pages/NewApp";
 import { Overview } from "./pages/Overview";
 import { AcceptInvite, Login, Setup } from "./pages/SignIn";
@@ -51,6 +52,10 @@ function Shell() {
     const name = decodeURIComponent(path.slice("/apps/".length));
     const job = Number(params.get("job")) || null;
     page = <AppDetail key={name} name={name} jobParam={job} />;
+    crumb = name;
+  } else if (path.startsWith("/projects/")) {
+    const name = decodeURIComponent(path.slice("/projects/".length));
+    page = <ProjectDetail key={name} name={name} />;
     crumb = name;
   } else if (path === "/account") {
     page = <Account />;

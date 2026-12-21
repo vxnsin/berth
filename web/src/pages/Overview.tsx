@@ -1,9 +1,53 @@
 import { useEffect, useState } from "react";
-import { api, useLive } from "../api";
+import { api, useLive, type App } from "../api";
 import { useMe } from "../auth";
 import { Mosaic } from "../Mosaic";
 import { Link } from "../router";
 import { Box, Status, duration } from "../ui";
+
+function AppRow({ a, child }: { a: App; child?: boolean }) {
+  return (
+    <tr>
+      <td className={child ? "svc" : undefined}>
+        <Link to={`/apps/${a.name}`} className="name">
+          {child ? a.service : a.name}
+        </Link>
+      </td>
+      <td>
+        <Status value={a.status} />
+      </td>
+      <td className="m">{a.built ? <span className="d">built from source</span> : a.image}</td>
+      <td>
+        {a.url ? (
+          <a href={a.url} target="_blank" rel="noreferrer" className="p">
+            {a.url.replace("http://", "")}
+          </a>
+        ) : (
+          <span className="d">{a.expose === "internal" ? "inside the project" : "no port"}</span>
+        )}
+      </td>
+    </tr>
+  );
+}
+
+function ProjectRows({ name, apps }: { name: string; apps: App[] }) {
+  const up = apps.filter((a) => a.status === "running").length;
+  return (
+    <>
+      <tr className="group">
+        <td colSpan={4}>
+          <Link to={`/projects/${name}`}>▾ {name}</Link>
+          <span className="tag">
+            {up}/{apps.length} running
+          </span>
+        </td>
+      </tr>
+      {apps.map((a) => (
+        <AppRow key={a.name} a={a} child />
+      ))}
+    </>
+  );
+}
 
 export function Overview() {
   const { can } = useMe();
@@ -146,28 +190,14 @@ export function Overview() {
               </tr>
             </thead>
             <tbody>
-              {list.map((a) => (
-                <tr key={a.name}>
-                  <td>
-                    <Link to={`/apps/${a.name}`} className="name">
-                      {a.name}
-                    </Link>
-                  </td>
-                  <td>
-                    <Status value={a.status} />
-                  </td>
-                  <td className="m">{a.image}</td>
-                  <td>
-                    {a.url ? (
-                      <a href={a.url} target="_blank" rel="noreferrer" className="p">
-                        {a.url.replace("http://", "")}
-                      </a>
-                    ) : (
-                      <span className="d">no port</span>
-                    )}
-                  </td>
-                </tr>
+              {[...new Set(list.flatMap((a) => (a.project ? [a.project] : [])))].sort().map((p) => (
+                <ProjectRows key={p} name={p} apps={list.filter((a) => a.project === p)} />
               ))}
+              {list
+                .filter((a) => !a.project)
+                .map((a) => (
+                  <AppRow key={a.name} a={a} />
+                ))}
             </tbody>
           </table>
         )}

@@ -25,9 +25,30 @@ pub struct PortMap {
 pub struct ContainerSpec {
     pub name: String,
     pub image: String,
+    pub command: Option<Vec<String>>,
     pub env: Vec<(String, String)>,
     pub port: Option<PortMap>,
+    /// Named volume and the path it is mounted at.
+    pub mounts: Vec<(String, String)>,
+    pub network: Option<NetworkAttach>,
+    pub memory: Option<i64>,
+    pub nano_cpus: Option<i64>,
     pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkAttach {
+    pub name: String,
+    pub alias: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildRequest {
+    /// A tar archive of the build context.
+    pub context: Vec<u8>,
+    pub dockerfile: String,
+    pub tag: String,
+    pub args: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +131,17 @@ pub trait Runtime: Send + Sync + 'static {
     fn stop(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     fn remove(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     fn logs(&self, id: &str, follow: bool, tail: usize) -> LogStreamBox;
+    /// The image id, or None if the image is not on this machine.
+    fn image_id(&self, image: &str) -> impl Future<Output = Result<Option<String>>> + Send;
+    /// Builds an image and returns its id. Every line of build output goes to `log`.
+    fn build(
+        &self,
+        req: BuildRequest,
+        log: &(dyn Fn(&str) + Send + Sync),
+    ) -> impl Future<Output = Result<String>> + Send;
+    fn ensure_network(&self, name: &str) -> impl Future<Output = Result<()>> + Send;
+    fn remove_network(&self, name: &str) -> impl Future<Output = Result<()>> + Send;
+    fn remove_volume(&self, name: &str) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// Docker pulls every tag of an image when none is given, so default to latest.

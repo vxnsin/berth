@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/vxnsin/berth/main/schema/berth.schema.json",
+  "title": "berth.yml",
+  "description": "A berth project: services that berth builds or pulls, wires together and keeps running.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "name", "services"],
+  "properties": {
+    "schema": {
+      "description": "Version of this format.",
+      "const": 1
+    },
+    "name": {
+      "description": "Project name. Apps are called <name>-<service>.",
+      "$ref": "#/$defs/name"
+    },
+    "services": {
+      "description": "The containers of this project, by name.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/name" },
+      "additionalProperties": { "$ref": "#/$defs/service" }
+    }
+  },
+  "$defs": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "maxLength": 40
+    },
+    "envKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "scalar": {
+      "type": ["string", "number", "boolean"]
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [
+        { "required": ["image"], "not": { "required": ["build"] } },
+        { "required": ["build"], "not": { "required": ["image"] } }
+      ],
+      "properties": {
+        "image": {
+          "description": "Image to pull, like postgres:17.",
+          "type": "string",
+          "minLength": 1
+        },
+        "build": {
+          "description": "Build from a Dockerfile. A folder relative to berth.yml, or context, dockerfile and args.",
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "context": { "type": "string", "default": "." },
+                "dockerfile": { "type": "string", "default": "Dockerfile" },
+                "args": {
+                  "type": "object",
+                  "propertyNames": { "$ref": "#/$defs/envKey" },
+                  "additionalProperties": { "$ref": "#/$defs/scalar" }
+                }
+              }
+            }
+          ]
+        },
+        "command": {
+          "description": "Replaces the image's command. A string runs through /bin/sh -c.",
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+          ]
+        },
+        "port": {
+          "description": "Port the container listens on.",
+          "$ref": "#/$defs/port"
+        },
+        "host_port": {
+          "description": "Port on 127.0.0.1 to publish it on. berth picks one from 20000 up when left out.",
+          "$ref": "#/$defs/port"
+        },
+        "expose": {
+          "description": "local: published on 127.0.0.1. internal: only other services of this project reach it, by service name.",
+          "enum": ["local", "internal"],
+          "default": "local"
+        },
+        "env": {
+          "description": "Environment variables.",
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/envKey" },
+          "additionalProperties": { "$ref": "#/$defs/scalar" }
+        },
+        "secrets": {
+          "description": "Variables whose values are set with `berth secrets set <project> <KEY>` and stored encrypted.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/envKey" }
+        },
+        "volumes": {
+          "description": "Named volumes and where they are mounted. Services of a project share a volume by using the same name.",
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/name" },
+          "additionalProperties": { "type": "string", "pattern": "^/" }
+        },
+        "health": {
+          "description": "A deploy only succeeds once this path answers with 2xx or 3xx. Needs port and expose: local.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["http"],
+          "properties": {
+            "http": { "type": "string", "pattern": "^/" },
+            "timeout": { "type": "integer", "minimum": 1, "maximum": 600, "default": 30 }
+          }
+        },
+        "depends_on": {
+          "description": "Services deployed before this one.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/name" }
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "memory": {
+              "description": "Memory limit like 256m or 1g.",
+              "type": "string",
+              "pattern": "^[0-9.]+ *([kKmMgG][bB]?|[bB])?$"
+            },
+            "cpus": {
+              "description": "CPU limit, like 0.5 or 2.",
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1024
+            }
+          }
+        }
+      }
+    }
+  }
+}

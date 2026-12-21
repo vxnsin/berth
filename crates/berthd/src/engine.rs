@@ -1,26 +1,32 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use berth_runtime::{
-    ContainerInfo, ContainerSpec, ContainerState, LABEL_APP, LABEL_SPEC, PortMap, Runtime,
-    RuntimeError,
+    BuildRequest, ContainerInfo, ContainerSpec, ContainerState, LABEL_APP, LABEL_SPEC,
+    NetworkAttach, PortMap, Runtime, RuntimeError,
 };
+use berth_spec::{BerthFile, Expose, app_name, valid_env_key, valid_name};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 
-use crate::store::{App, Desired, Store, now};
+use crate::store::{App, Desired, Extra, Project, Store, now};
+use crate::vault::Vault;
 
 const MAX_JOBS: usize = 200;
+const MAX_OUTPUT: usize = 500;
+const OUTPUT_EVERY: Duration = Duration::from_millis(200);
 const HOST_PORTS: std::ops::Range<u16> = 20000..30000;
 const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RunState {
+    Queued,
     Running,
     Ok,
     Failed,
@@ -40,15 +46,34 @@ pub struct Job {
     pub action: String,
     pub state: RunState,
     pub steps: Vec<Step>,
+    /// The last lines of build output; `output_lines` counts all of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub output_lines: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     pub error: Option<String>,
     pub started_at: i64,
     pub finished_at: Option<i64>,
+    #[serde(skip)]
+    emitted: Option<Instant>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobRef {
+    pub app: String,
+    pub job: u64,
 }
 
 #[derive(Debug, Clone)]
 pub enum Event {
     Apps,
-    Job(Job),
+    Job(Box<Job>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +86,14 @@ pub struct AppInput {
     pub env: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ProjectInput {
+    pub file: String,
+    /// Service → id of a finished build job.
+    #[serde(default)]
+    pub builds: BTreeMap<String, u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AppView {
     #[serde(flatten)]
@@ -68,6 +101,17 @@ pub struct AppView {
     pub status: &'static str,
     pub container: Option<String>,
     pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectView {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub updated_by: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub apps: Vec<AppView>,
 }
 
 #[derive(Debug)]
@@ -84,28 +128,35 @@ impl From<rusqlite::Error> for EngineError {
     }
 }
 
+enum Task {
+    App {
+        name: String,
+        action: &'static str,
+    },
+    Cleanup {
+        project: String,
+        volumes: Vec<String>,
+    },
+}
+
+impl Task {
+    fn label(&self) -> (&str, &'static str) {
+        match self {
+            Task::App { name, action } => (name, action),
+            Task::Cleanup { project, .. } => (project, "cleanup"),
+        }
+    }
+}
+
 pub struct Engine<R: Runtime> {
     pub runtime: R,
     store: Store,
+    vault: Vault,
     jobs: Mutex<VecDeque<Job>>,
     next_job: AtomicU64,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     events: broadcast::Sender<Event>,
     settle: Duration,
-}
-
-pub fn valid_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    matches!(chars.next(), Some('a'..='z'))
-        && name.len() <= 40
-        && !name.ends_with('-')
-        && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-'))
-}
-
-fn valid_env_key(key: &str) -> bool {
-    let mut chars = key.chars();
-    matches!(chars.next(), Some('A'..='Z' | 'a'..='z' | '_'))
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// FNV-1a, stable across builds so an upgrade of berthd does not recreate every container.
@@ -122,13 +173,49 @@ pub fn container_name(app: &str) -> String {
     format!("berth-{app}")
 }
 
-pub fn spec_for(app: &App) -> ContainerSpec {
+pub fn network_name(project: &str) -> String {
+    format!("berth-{project}")
+}
+
+/// Volumes belong to the project, so services of one project can share them by name.
+pub fn volume_name(app: &App, volume: &str) -> String {
+    format!("berth-{}-{volume}", scope(app))
+}
+
+pub fn scope(app: &App) -> &str {
+    app.project.as_deref().unwrap_or(&app.name)
+}
+
+/// The container berth wants for an app. Secret values are added only when creating it;
+/// `revs` makes a changed secret change the spec hash.
+pub fn spec_for(app: &App, revs: &BTreeMap<String, String>) -> ContainerSpec {
     let mut canonical = format!("{}\0{:?}\0{:?}", app.image, app.port, app.host_port);
     for (k, v) in &app.env {
         canonical.push('\0');
         canonical.push_str(k);
         canonical.push('=');
         canonical.push_str(v);
+    }
+    let network = app.project.as_ref().map(|p| NetworkAttach {
+        name: network_name(p),
+        alias: app.service.clone().unwrap_or_else(|| app.name.clone()),
+    });
+    if app.project.is_some() || app.extra != Extra::default() {
+        let secrets: Vec<_> = app
+            .extra
+            .secrets
+            .iter()
+            .map(|k| format!("{k}={}", revs.get(k).map_or("-", String::as_str)))
+            .collect();
+        canonical.push_str(&format!(
+            "\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}\0{:?}\0{secrets:?}",
+            network,
+            app.extra.command,
+            app.extra.volumes,
+            app.extra.memory,
+            app.extra.cpus,
+            app.expose,
+        ));
     }
     let labels = BTreeMap::from([
         (LABEL_APP.to_owned(), app.name.clone()),
@@ -137,6 +224,7 @@ pub fn spec_for(app: &App) -> ContainerSpec {
     ContainerSpec {
         name: container_name(&app.name),
         image: app.image.clone(),
+        command: app.extra.command.clone(),
         env: app
             .env
             .iter()
@@ -150,6 +238,15 @@ pub fn spec_for(app: &App) -> ContainerSpec {
             }),
             _ => None,
         },
+        mounts: app
+            .extra
+            .volumes
+            .iter()
+            .map(|(vol, path)| (volume_name(app, vol), path.clone()))
+            .collect(),
+        network,
+        memory: app.extra.memory,
+        nano_cpus: app.extra.cpus.map(|c| (c * 1e9) as i64),
         labels,
     }
 }
@@ -161,12 +258,51 @@ fn is_up(c: &ContainerInfo) -> bool {
     )
 }
 
+fn short_image(image: &str) -> &str {
+    image
+        .strip_prefix("sha256:")
+        .map_or(image, |id| &id[..id.len().min(12)])
+}
+
+/// Status code of a plain HTTP GET on localhost, or None if nothing answered.
+async fn http_status(port: u16, path: &str) -> Option<u16> {
+    let connect = tokio::net::TcpStream::connect((LOCALHOST, port));
+    let mut stream = tokio::time::timeout(Duration::from_secs(2), connect)
+        .await
+        .ok()?
+        .ok()?;
+    let request =
+        format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nUser-Agent: berth-health\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut buf = Vec::with_capacity(64);
+    let mut chunk = [0u8; 64];
+    while !buf.windows(2).any(|w| w == b"\r\n") && buf.len() < 256 {
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let line = String::from_utf8_lossy(&buf);
+    let mut parts = line.split_whitespace();
+    parts
+        .next()
+        .filter(|v| v.starts_with("HTTP/"))
+        .and(parts.next())?
+        .parse()
+        .ok()
+}
+
 impl<R: Runtime> Engine<R> {
-    pub fn new(runtime: R, store: Store) -> Self {
+    pub fn new(runtime: R, store: Store, vault: Vault) -> Self {
         let (events, _) = broadcast::channel(256);
         Engine {
             runtime,
             store,
+            vault,
             jobs: Mutex::new(VecDeque::new()),
             next_job: AtomicU64::new(1),
             locks: Mutex::new(HashMap::new()),
@@ -218,9 +354,31 @@ impl<R: Runtime> Engine<R> {
                 return;
             };
             f(job);
+            job.emitted = Some(Instant::now());
             job.clone()
         };
-        self.emit(Event::Job(snapshot));
+        self.emit(Event::Job(Box::new(snapshot)));
+    }
+
+    fn push_output(&self, id: u64, line: &str) {
+        let snapshot = {
+            let mut jobs = self.jobs.lock().unwrap();
+            let Some(job) = jobs.iter_mut().find(|j| j.id == id) else {
+                return;
+            };
+            job.output.push(line.to_owned());
+            job.output_lines += 1;
+            if job.output.len() > MAX_OUTPUT {
+                let cut = job.output.len() - MAX_OUTPUT;
+                job.output.drain(..cut);
+            }
+            if job.emitted.is_some_and(|t| t.elapsed() < OUTPUT_EVERY) {
+                return;
+            }
+            job.emitted = Some(Instant::now());
+            job.clone()
+        };
+        self.emit(Event::Job(Box::new(snapshot)));
     }
 
     fn new_job(&self, app: &str, action: &str) -> u64 {
@@ -229,11 +387,15 @@ impl<R: Runtime> Engine<R> {
             id,
             app: app.to_owned(),
             action: action.to_owned(),
-            state: RunState::Running,
+            state: RunState::Queued,
             steps: Vec::new(),
+            output: Vec::new(),
+            output_lines: 0,
+            image: None,
             error: None,
             started_at: now(),
             finished_at: None,
+            emitted: None,
         };
         {
             let mut jobs = self.jobs.lock().unwrap();
@@ -242,7 +404,7 @@ impl<R: Runtime> Engine<R> {
                 jobs.pop_front();
             }
         }
-        self.emit(Event::Job(job));
+        self.emit(Event::Job(Box::new(job)));
         id
     }
 
@@ -285,6 +447,13 @@ impl<R: Runtime> Engine<R> {
         self.emit(Event::Apps);
     }
 
+    fn revs(&self, app: &App) -> BTreeMap<String, String> {
+        if app.extra.secrets.is_empty() {
+            return BTreeMap::new();
+        }
+        self.store.secret_revs(scope(app)).unwrap_or_default()
+    }
+
     fn pick_host_port(&self, exclude: &str) -> Result<u16, EngineError> {
         let used: Vec<u16> = self
             .store
@@ -299,6 +468,39 @@ impl<R: Runtime> Engine<R> {
             .ok_or_else(|| {
                 EngineError::Conflict("no free host port between 20000 and 29999".into())
             })
+    }
+
+    fn host_port_taken(&self, name: &str, port: u16) -> Result<bool, EngineError> {
+        Ok(self
+            .store
+            .list()?
+            .into_iter()
+            .any(|a| a.name != name && a.host_port == Some(port)))
+    }
+
+    /// The given host port, the one the app had, or a free one.
+    fn host_port_for(
+        &self,
+        name: &str,
+        port: Option<u16>,
+        wanted: Option<u16>,
+        existing: Option<&App>,
+    ) -> Result<Option<u16>, EngineError> {
+        match (port, wanted) {
+            (None, _) => Ok(None),
+            (Some(_), Some(h)) => {
+                if self.host_port_taken(name, h)? {
+                    return Err(EngineError::Conflict(format!(
+                        "host port {h} is used by another app"
+                    )));
+                }
+                Ok(Some(h))
+            }
+            (Some(_), None) => match existing.and_then(|a| a.host_port) {
+                Some(h) => Ok(Some(h)),
+                None => Ok(Some(self.pick_host_port(name)?)),
+            },
+        }
     }
 
     pub fn validate(&self, input: &AppInput) -> Result<(), EngineError> {
@@ -330,30 +532,25 @@ impl<R: Runtime> Engine<R> {
         Ok(())
     }
 
+    fn not_in_project(app: &App) -> Result<(), EngineError> {
+        match &app.project {
+            Some(p) => Err(EngineError::Conflict(format!(
+                "'{}' belongs to project '{p}'; change its berth.yml and run berth up, or berth down {p}",
+                app.name
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Creates the app or replaces its settings, then deploys it.
     pub fn apply(self: &Arc<Self>, input: AppInput) -> Result<(App, u64), EngineError> {
         self.validate(&input)?;
         let existing = self.store.get(&input.name)?;
-        let host_port = match (input.port, input.host_port) {
-            (None, _) => None,
-            (Some(_), Some(h)) => {
-                let taken = self
-                    .store
-                    .list()?
-                    .into_iter()
-                    .any(|a| a.name != input.name && a.host_port == Some(h));
-                if taken {
-                    return Err(EngineError::Conflict(format!(
-                        "host port {h} is used by another app"
-                    )));
-                }
-                Some(h)
-            }
-            (Some(_), None) => match existing.as_ref().and_then(|a| a.host_port) {
-                Some(h) => Some(h),
-                None => Some(self.pick_host_port(&input.name)?),
-            },
-        };
+        if let Some(e) = &existing {
+            Self::not_in_project(e)?;
+        }
+        let host_port =
+            self.host_port_for(&input.name, input.port, input.host_port, existing.as_ref())?;
         let ts = now();
         let app = App {
             name: input.name,
@@ -364,6 +561,7 @@ impl<R: Runtime> Engine<R> {
             desired: Desired::Running,
             created_at: existing.as_ref().map_or(ts, |a| a.created_at),
             updated_at: ts,
+            ..Default::default()
         };
         self.store.upsert(&app)?;
         self.emit(Event::Apps);
@@ -392,25 +590,348 @@ impl<R: Runtime> Engine<R> {
     }
 
     pub fn delete(self: &Arc<Self>, name: &str) -> Result<u64, EngineError> {
-        if !self.store.delete(name)? {
-            return Err(EngineError::NotFound(format!("no app named '{name}'")));
-        }
+        let app = self
+            .store
+            .get(name)?
+            .ok_or_else(|| EngineError::NotFound(format!("no app named '{name}'")))?;
+        Self::not_in_project(&app)?;
+        self.store.delete(name)?;
         self.emit(Event::Apps);
         Ok(self.spawn_job(name, "delete"))
     }
 
-    fn spawn_job(self: &Arc<Self>, app: &str, action: &str) -> u64 {
-        let id = self.new_job(app, action);
+    /// Builds the image of one service from a tar of its build context.
+    pub fn build(
+        self: &Arc<Self>,
+        project: &str,
+        service: &str,
+        context: Vec<u8>,
+        dockerfile: String,
+        args: BTreeMap<String, String>,
+    ) -> Result<u64, EngineError> {
+        if !valid_name(project) || !valid_name(service) {
+            return Err(EngineError::BadRequest(
+                "project and service must be names like shop and web".into(),
+            ));
+        }
+        let name = app_name(project, service);
+        if !valid_name(&name) {
+            return Err(EngineError::BadRequest(format!(
+                "'{name}' is longer than 40 characters"
+            )));
+        }
+        if let Some(existing) = self.store.get(&name)?
+            && existing.project.as_deref() != Some(project)
+        {
+            return Err(EngineError::Conflict(format!(
+                "an app named '{name}' already exists outside project '{project}'"
+            )));
+        }
+        if dockerfile.trim().is_empty() || dockerfile.contains("..") {
+            return Err(EngineError::BadRequest(
+                "dockerfile must be a path inside the build context".into(),
+            ));
+        }
+        if let Some(k) = args.keys().find(|k| !valid_env_key(k)) {
+            return Err(EngineError::BadRequest(format!(
+                "'{k}' is not a valid build argument name"
+            )));
+        }
+        let id = self.new_job(&name, "build");
         let engine = self.clone();
-        let app = app.to_owned();
-        let action = action.to_owned();
         tokio::spawn(async move {
-            let lock = engine.lock_for(&app);
-            let _guard = lock.lock().await;
-            let result = engine.run_job(id, &app, &action).await;
+            engine.update_job(id, |j| j.state = RunState::Running);
+            engine.step(Some(id), "build", &dockerfile);
+            let req = BuildRequest {
+                context,
+                dockerfile,
+                tag: format!("berth/{name}:latest"),
+                args,
+            };
+            let log = |line: &str| engine.push_output(id, line);
+            let result = match engine.runtime.build(req, &log).await {
+                Ok(image) => {
+                    engine.update_job(id, |j| {
+                        if let Some(s) = j.steps.last_mut() {
+                            s.state = RunState::Ok;
+                            s.detail = format!("{} → {}", s.detail, short_image(&image));
+                        }
+                        j.image = Some(image);
+                    });
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            };
             engine.finish(id, result);
         });
-        id
+        Ok(id)
+    }
+
+    fn problems_text(problems: &[berth_spec::Problem]) -> String {
+        problems
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Makes the apps of a project match its berth.yml and deploys them in dependency order.
+    pub fn apply_project(
+        self: &Arc<Self>,
+        name: &str,
+        input: ProjectInput,
+        by: &str,
+    ) -> Result<(BerthFile, Vec<JobRef>), EngineError> {
+        let file = berth_spec::parse(&input.file)
+            .map_err(|p| EngineError::BadRequest(Self::problems_text(&p)))?;
+        if file.name != name {
+            return Err(EngineError::BadRequest(format!(
+                "berth.yml is for '{}', not '{name}'",
+                file.name
+            )));
+        }
+        let order = berth_spec::order(&file).map_err(|cycle| {
+            EngineError::BadRequest(format!("depends_on forms a loop: {}", cycle.join(" → ")))
+        })?;
+        let existing: BTreeMap<String, App> = self
+            .store
+            .apps_of(name)?
+            .into_iter()
+            .map(|a| (a.name.clone(), a))
+            .collect();
+
+        let revs = self.store.secret_revs(name)?;
+        let missing: BTreeSet<&str> = file
+            .services
+            .values()
+            .flat_map(|s| &s.secrets)
+            .filter(|k| !revs.contains_key(*k))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            let cmds: Vec<String> = missing
+                .iter()
+                .map(|k| format!("  berth secrets set {name} {k}"))
+                .collect();
+            return Err(EngineError::BadRequest(format!(
+                "set these secrets first:\n{}",
+                cmds.join("\n")
+            )));
+        }
+
+        let mut images = BTreeMap::new();
+        for (svc, s) in &file.services {
+            let app = app_name(name, svc);
+            if let Some(other) = self.store.get(&app)?
+                && other.project.as_deref() != Some(name)
+            {
+                return Err(EngineError::Conflict(format!(
+                    "an app named '{app}' already exists outside project '{name}'"
+                )));
+            }
+            let image = match &s.image {
+                Some(img) => (img.trim().to_owned(), false),
+                None => match input.builds.get(svc) {
+                    Some(job) => {
+                        let built = self
+                            .job(*job)
+                            .filter(|j| j.action == "build" && j.app == app)
+                            .ok_or_else(|| {
+                                EngineError::BadRequest(format!(
+                                    "build job {job} is not a build of '{app}'"
+                                ))
+                            })?;
+                        match (built.state, built.image) {
+                            (RunState::Ok, Some(img)) => (img, true),
+                            _ => {
+                                return Err(EngineError::BadRequest(format!(
+                                    "build job {job} of '{app}' did not finish"
+                                )));
+                            }
+                        }
+                    }
+                    None => match existing.get(&app).filter(|a| a.extra.built) {
+                        Some(a) => (a.image.clone(), true),
+                        None => {
+                            return Err(EngineError::BadRequest(format!(
+                                "service '{svc}' is built from source: run berth up in the project folder"
+                            )));
+                        }
+                    },
+                },
+            };
+            if let Some(h) = s.host_port
+                && self.host_port_taken(&app, h)?
+            {
+                return Err(EngineError::Conflict(format!(
+                    "host port {h} of '{svc}' is used by another app"
+                )));
+            }
+            images.insert(svc.clone(), image);
+        }
+
+        let ts = now();
+        for svc in &order {
+            let s = &file.services[svc];
+            let app_name = app_name(name, svc);
+            let old = existing.get(&app_name);
+            let port_for_host = s.port.filter(|_| s.expose == Expose::Local);
+            let host_port = self.host_port_for(&app_name, port_for_host, s.host_port, old)?;
+            let (image, built) = images.remove(svc).unwrap_or_default();
+            let app = App {
+                name: app_name,
+                image,
+                port: s.port,
+                host_port,
+                env: s.env_text(),
+                desired: Desired::Running,
+                created_at: old.map_or(ts, |a| a.created_at),
+                updated_at: ts,
+                project: Some(name.to_owned()),
+                service: Some(svc.clone()),
+                expose: s.expose,
+                extra: Extra {
+                    command: s.command.as_ref().map(|c| c.argv()),
+                    volumes: s.volumes.clone(),
+                    secrets: s.secrets.clone(),
+                    health: s.health.clone(),
+                    memory: s.memory_bytes(),
+                    cpus: s.cpus(),
+                    built,
+                },
+            };
+            self.store.upsert(&app)?;
+        }
+        let mut tasks = Vec::new();
+        for gone in existing
+            .keys()
+            .filter(|a| !file.services.keys().any(|svc| app_name(name, svc) == **a))
+        {
+            self.store.delete(gone)?;
+            tasks.push(Task::App {
+                name: gone.clone(),
+                action: "delete",
+            });
+        }
+        self.store.put_project(name, &input.file, by)?;
+        tasks.extend(order.iter().map(|svc| Task::App {
+            name: app_name(name, svc),
+            action: "deploy",
+        }));
+        self.emit(Event::Apps);
+        let jobs = self.spawn_chain(tasks);
+        Ok((file, jobs))
+    }
+
+    /// Removes every app of a project, its network and, if asked, its volumes.
+    pub fn down_project(
+        self: &Arc<Self>,
+        name: &str,
+        volumes: bool,
+    ) -> Result<Vec<JobRef>, EngineError> {
+        if self.store.project(name)?.is_none() {
+            return Err(EngineError::NotFound(format!("no project named '{name}'")));
+        }
+        let apps = self.store.apps_of(name)?;
+        let vols: BTreeSet<String> = if volumes {
+            apps.iter()
+                .flat_map(|a| a.extra.volumes.keys().map(|v| volume_name(a, v)))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        self.store.delete_project(name)?;
+        self.emit(Event::Apps);
+        let mut tasks: Vec<Task> = apps
+            .into_iter()
+            .map(|a| Task::App {
+                name: a.name,
+                action: "delete",
+            })
+            .collect();
+        tasks.push(Task::Cleanup {
+            project: name.to_owned(),
+            volumes: vols.into_iter().collect(),
+        });
+        Ok(self.spawn_chain(tasks))
+    }
+
+    fn spawn_job(self: &Arc<Self>, app: &str, action: &'static str) -> u64 {
+        self.spawn_chain(vec![Task::App {
+            name: app.to_owned(),
+            action,
+        }])[0]
+            .job
+    }
+
+    /// Runs tasks one after another. After a failed task, later deploys are skipped.
+    fn spawn_chain(self: &Arc<Self>, tasks: Vec<Task>) -> Vec<JobRef> {
+        let planned: Vec<(u64, Task)> = tasks
+            .into_iter()
+            .map(|t| {
+                let (app, action) = t.label();
+                (self.new_job(app, action), t)
+            })
+            .collect();
+        let refs = planned
+            .iter()
+            .map(|(id, t)| JobRef {
+                app: t.label().0.to_owned(),
+                job: *id,
+            })
+            .collect();
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let mut failed: Option<String> = None;
+            for (id, task) in planned {
+                if let (
+                    Some(f),
+                    Task::App {
+                        action: "deploy", ..
+                    },
+                ) = (&failed, &task)
+                {
+                    engine.finish(id, Err(format!("skipped because {f} failed")));
+                    continue;
+                }
+                engine.update_job(id, |j| j.state = RunState::Running);
+                let result = match &task {
+                    Task::App { name, action } => {
+                        let lock = engine.lock_for(name);
+                        let _guard = lock.lock().await;
+                        engine.run_job(id, name, action).await
+                    }
+                    Task::Cleanup { project, volumes } => {
+                        engine.cleanup(id, project, volumes).await
+                    }
+                };
+                if result.is_err() && failed.is_none() {
+                    failed = Some(task.label().0.to_owned());
+                }
+                engine.finish(id, result);
+            }
+        });
+        refs
+    }
+
+    async fn cleanup(&self, id: u64, project: &str, volumes: &[String]) -> Result<(), String> {
+        let job = Some(id);
+        let net = network_name(project);
+        self.step(job, "network", &net);
+        self.runtime
+            .remove_network(&net)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.step_ok(job);
+        for v in volumes {
+            self.step(job, "volume", v);
+            self.runtime
+                .remove_volume(v)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.step_ok(job);
+        }
+        Ok(())
     }
 
     async fn run_job(&self, id: u64, name: &str, action: &str) -> Result<(), String> {
@@ -425,7 +946,7 @@ impl<R: Runtime> Engine<R> {
             .ok_or_else(|| format!("app '{name}' was deleted"))?;
         if action == "restart" {
             let containers = self.containers_of(name).await?;
-            let hash = spec_for(&app).labels[LABEL_SPEC].clone();
+            let hash = spec_for(&app, &self.revs(&app)).labels[LABEL_SPEC].clone();
             if let Some(c) = containers.iter().find(|c| c.spec_hash() == Some(&hash)) {
                 self.step(job, "stop", &c.name);
                 self.runtime.stop(&c.id).await.map_err(|e| e.to_string())?;
@@ -433,7 +954,7 @@ impl<R: Runtime> Engine<R> {
                 self.step(job, "start", &c.name);
                 self.runtime.start(&c.id).await.map_err(|e| e.to_string())?;
                 self.step_ok(job);
-                return self.check(job, &c.id).await;
+                return self.check(job, &app, &c.id).await;
             }
         }
         self.reconcile_app(&app, job).await
@@ -462,30 +983,92 @@ impl<R: Runtime> Engine<R> {
         Ok(())
     }
 
-    async fn check(&self, job: Option<u64>, id: &str) -> Result<(), String> {
+    async fn failure_with_logs(&self, id: &str, status: &str) -> String {
+        let mut tail = String::new();
+        let mut logs = self.runtime.logs(id, false, 15);
+        while let Some(Ok(line)) = logs.next().await {
+            tail.push_str(&line.text);
+        }
+        let tail = tail.trim_end();
+        if tail.is_empty() {
+            format!("container stopped: {status}")
+        } else {
+            format!("container stopped: {status}\n{tail}")
+        }
+    }
+
+    async fn check(&self, job: Option<u64>, app: &App, id: &str) -> Result<(), String> {
         self.step(job, "check", "container keeps running");
         tokio::time::sleep(self.settle).await;
         let list = self.runtime.list().await.map_err(|e| e.to_string())?;
         match list.iter().find(|c| c.id == id) {
-            Some(c) if c.state == ContainerState::Running => {
-                self.step_ok(job);
-                Ok(())
-            }
-            Some(c) => {
-                let mut tail = String::new();
-                let mut logs = self.runtime.logs(id, false, 15);
-                while let Some(Ok(line)) = logs.next().await {
-                    tail.push_str(&line.text);
-                }
-                let tail = tail.trim_end();
-                Err(if tail.is_empty() {
-                    format!("container stopped: {}", c.status)
-                } else {
-                    format!("container stopped: {}\n{tail}", c.status)
-                })
-            }
-            None => Err("container disappeared".into()),
+            Some(c) if c.state == ContainerState::Running => self.step_ok(job),
+            Some(c) => return Err(self.failure_with_logs(id, &c.status).await),
+            None => return Err("container disappeared".into()),
         }
+        let (Some(health), Some(port)) = (&app.extra.health, app.host_port) else {
+            return Ok(());
+        };
+        self.step(
+            job,
+            "health",
+            &format!("GET 127.0.0.1:{port}{}", health.http),
+        );
+        let deadline = Instant::now() + Duration::from_secs(u64::from(health.timeout));
+        let mut last = None;
+        loop {
+            match http_status(port, &health.http).await {
+                Some(code) if (200..400).contains(&code) => {
+                    self.step_ok(job);
+                    return Ok(());
+                }
+                other => last = other.or(last),
+            }
+            if Instant::now() >= deadline {
+                return Err(match last {
+                    Some(code) => format!(
+                        "{} still answered {code} after {}s",
+                        health.http, health.timeout
+                    ),
+                    None => format!(
+                        "nothing answered on {} within {}s",
+                        health.http, health.timeout
+                    ),
+                });
+            }
+            let list = self.runtime.list().await.map_err(|e| e.to_string())?;
+            if let Some(c) = list.iter().find(|c| c.id == id && !is_up(c)) {
+                return Err(self.failure_with_logs(id, &c.status).await);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Environment for secrets, decrypted only for the container being created.
+    fn secret_env(&self, app: &App) -> Result<Vec<(String, String)>, String> {
+        if app.extra.secrets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sc = scope(app);
+        let values: BTreeMap<String, Vec<u8>> = self
+            .store
+            .secret_values(sc)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+        app.extra
+            .secrets
+            .iter()
+            .map(|k| {
+                let sealed = values
+                    .get(k)
+                    .ok_or_else(|| format!("secret {k} is not set: berth secrets set {sc} {k}"))?;
+                let value = self.vault.unseal(sealed).ok_or_else(|| {
+                    format!("secret {k} cannot be decrypted; was secrets.key replaced?")
+                })?;
+                Ok((k.clone(), value))
+            })
+            .collect()
     }
 
     async fn reconcile_app(&self, app: &App, job: Option<u64>) -> Result<(), String> {
@@ -500,9 +1083,9 @@ impl<R: Runtime> Engine<R> {
                 Ok(())
             }
             Desired::Running => {
-                let spec = spec_for(app);
-                let hash = &spec.labels[LABEL_SPEC];
-                if let Some(current) = containers.iter().find(|c| c.spec_hash() == Some(hash)) {
+                let mut spec = spec_for(app, &self.revs(app));
+                let hash = spec.labels[LABEL_SPEC].clone();
+                if let Some(current) = containers.iter().find(|c| c.spec_hash() == Some(&hash)) {
                     for old in containers.iter().filter(|c| c.id != current.id) {
                         self.step(job, "remove", &old.name);
                         self.runtime
@@ -519,18 +1102,32 @@ impl<R: Runtime> Engine<R> {
                             .map_err(|e| e.to_string())?;
                         self.step_ok(job);
                         if job.is_some() {
-                            return self.check(job, &current.id).await;
+                            return self.check(job, app, &current.id).await;
                         }
                     }
                     return Ok(());
                 }
 
-                self.step(job, "pull", &app.image);
-                self.runtime
-                    .pull(&app.image)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                if app.extra.built {
+                    self.step(job, "image", short_image(&app.image));
+                    match self.runtime.image_id(&app.image).await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return Err(
+                                "the image built for this app is gone; run berth up again".into()
+                            );
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                } else {
+                    self.step(job, "pull", &app.image);
+                    self.runtime
+                        .pull(&app.image)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
                 self.step_ok(job);
+                spec.env.extend(self.secret_env(app)?);
                 for old in &containers {
                     self.step(job, "remove", &old.name);
                     self.runtime
@@ -538,6 +1135,12 @@ impl<R: Runtime> Engine<R> {
                         .await
                         .map_err(|e| e.to_string())?;
                     self.step_ok(job);
+                }
+                if let Some(net) = &spec.network {
+                    self.runtime
+                        .ensure_network(&net.name)
+                        .await
+                        .map_err(|e| e.to_string())?;
                 }
                 self.step(job, "create", &spec.name);
                 let id = self
@@ -555,7 +1158,7 @@ impl<R: Runtime> Engine<R> {
                 self.runtime.start(&id).await.map_err(|e| e.to_string())?;
                 self.step_ok(job);
                 if job.is_some() {
-                    return self.check(job, &id).await;
+                    return self.check(job, app, &id).await;
                 }
                 Ok(())
             }
@@ -596,22 +1199,110 @@ impl<R: Runtime> Engine<R> {
         Ok(())
     }
 
+    fn view(&self, app: App, containers: Option<&Vec<ContainerInfo>>) -> AppView {
+        let revs = self.revs(&app);
+        view(app, &revs, containers)
+    }
+
     pub async fn views(&self) -> Result<Vec<AppView>, EngineError> {
         let apps = self.store.list()?;
         let containers = self.runtime.list().await;
         Ok(apps
             .into_iter()
-            .map(|a| view(a, containers.as_ref().ok()))
+            .map(|a| self.view(a, containers.as_ref().ok()))
             .collect())
     }
 
-    pub async fn view(&self, name: &str) -> Result<AppView, EngineError> {
+    pub async fn app_view(&self, name: &str) -> Result<AppView, EngineError> {
         let app = self
             .store
             .get(name)?
             .ok_or_else(|| EngineError::NotFound(format!("no app named '{name}'")))?;
         let containers = self.runtime.list().await;
-        Ok(view(app, containers.as_ref().ok()))
+        Ok(self.view(app, containers.as_ref().ok()))
+    }
+
+    fn project_view(
+        &self,
+        p: Project,
+        with_file: bool,
+        containers: Option<&Vec<ContainerInfo>>,
+    ) -> Result<ProjectView, EngineError> {
+        let apps = self
+            .store
+            .apps_of(&p.name)?
+            .into_iter()
+            .map(|a| self.view(a, containers))
+            .collect();
+        Ok(ProjectView {
+            file: with_file.then_some(p.file),
+            name: p.name,
+            updated_by: p.updated_by,
+            created_at: p.created_at,
+            updated_at: p.updated_at,
+            apps,
+        })
+    }
+
+    pub async fn projects(&self) -> Result<Vec<ProjectView>, EngineError> {
+        let containers = self.runtime.list().await;
+        self.store
+            .projects()?
+            .into_iter()
+            .map(|p| self.project_view(p, false, containers.as_ref().ok()))
+            .collect()
+    }
+
+    pub async fn project(&self, name: &str) -> Result<ProjectView, EngineError> {
+        let p = self
+            .store
+            .project(name)?
+            .ok_or_else(|| EngineError::NotFound(format!("no project named '{name}'")))?;
+        let containers = self.runtime.list().await;
+        self.project_view(p, true, containers.as_ref().ok())
+    }
+
+    pub fn secrets(&self, scope: &str) -> Result<Vec<crate::store::SecretMeta>, EngineError> {
+        Ok(self.store.secrets(scope)?)
+    }
+
+    pub fn set_secret(
+        &self,
+        scope: &str,
+        key: &str,
+        value: &str,
+        by: &str,
+    ) -> Result<(), EngineError> {
+        if !valid_name(scope) {
+            return Err(EngineError::BadRequest(
+                "secrets belong to a project or app name".into(),
+            ));
+        }
+        if !valid_env_key(key) {
+            return Err(EngineError::BadRequest(format!(
+                "'{key}' is not a valid variable name"
+            )));
+        }
+        if value.len() > 64 * 1024 {
+            return Err(EngineError::BadRequest(
+                "a secret can be at most 64 KiB".into(),
+            ));
+        }
+        let rev = crate::crypto::hex(&crate::crypto::random_bytes::<8>());
+        self.store
+            .put_secret(scope, key, &self.vault.seal(value), &rev, by)?;
+        self.emit(Event::Apps);
+        Ok(())
+    }
+
+    pub fn delete_secret(&self, scope: &str, key: &str) -> Result<(), EngineError> {
+        if !self.store.delete_secret(scope, key)? {
+            return Err(EngineError::NotFound(format!(
+                "{scope} has no secret {key}"
+            )));
+        }
+        self.emit(Event::Apps);
+        Ok(())
     }
 
     /// The container whose logs `berth logs` shows: the current one, else any.
@@ -620,7 +1311,7 @@ impl<R: Runtime> Engine<R> {
             .store
             .get(name)?
             .ok_or_else(|| EngineError::NotFound(format!("no app named '{name}'")))?;
-        let hash = spec_for(&app).labels[LABEL_SPEC].clone();
+        let hash = spec_for(&app, &self.revs(&app)).labels[LABEL_SPEC].clone();
         let list = self.runtime.list().await.map_err(|e| match e {
             RuntimeError::Unavailable(m) => EngineError::Internal(m),
             other => EngineError::Internal(other.to_string()),
@@ -634,7 +1325,11 @@ impl<R: Runtime> Engine<R> {
     }
 }
 
-fn view(app: App, containers: Option<&Vec<ContainerInfo>>) -> AppView {
+fn view(
+    app: App,
+    revs: &BTreeMap<String, String>,
+    containers: Option<&Vec<ContainerInfo>>,
+) -> AppView {
     let url = match (app.port, app.host_port) {
         (Some(_), Some(h)) => Some(format!("http://127.0.0.1:{h}")),
         _ => None,
@@ -647,7 +1342,7 @@ fn view(app: App, containers: Option<&Vec<ContainerInfo>>) -> AppView {
             url,
         };
     };
-    let hash = spec_for(&app).labels[LABEL_SPEC].clone();
+    let hash = spec_for(&app, revs).labels[LABEL_SPEC].clone();
     let mine: Vec<_> = list
         .iter()
         .filter(|c| c.app() == Some(app.name.as_str()))
@@ -692,6 +1387,9 @@ mod tests {
     struct Fake {
         containers: Mutex<Vec<(ContainerInfo, ContainerSpec)>>,
         pulls: Mutex<Vec<String>>,
+        images: Mutex<BTreeSet<String>>,
+        networks: Mutex<BTreeSet<String>>,
+        removed_volumes: Mutex<Vec<String>>,
         next: AtomicU64,
     }
 
@@ -717,6 +1415,9 @@ mod tests {
                 .collect())
         }
         async fn create(&self, spec: &ContainerSpec) -> berth_runtime::Result<String> {
+            if let Some(n) = &spec.network {
+                assert!(self.networks.lock().unwrap().contains(&n.name));
+            }
             let id = format!("c{}", self.next.fetch_add(1, Ordering::Relaxed));
             let info = ContainerInfo {
                 id: id.clone(),
@@ -744,6 +1445,42 @@ mod tests {
         fn logs(&self, _id: &str, _follow: bool, _tail: usize) -> LogStreamBox {
             Box::pin(futures_util::stream::empty())
         }
+        async fn image_id(&self, image: &str) -> berth_runtime::Result<Option<String>> {
+            Ok(self
+                .images
+                .lock()
+                .unwrap()
+                .contains(image)
+                .then(|| image.to_owned()))
+        }
+        async fn build(
+            &self,
+            req: BuildRequest,
+            log: &(dyn Fn(&str) + Send + Sync),
+        ) -> berth_runtime::Result<String> {
+            log(&format!(
+                "Step 1/1 : FROM scratch ({} bytes)",
+                req.context.len()
+            ));
+            if req.context.is_empty() {
+                return Err(RuntimeError::Failed("empty context".into()));
+            }
+            let id = format!("sha256:{:064}", self.next.fetch_add(1, Ordering::Relaxed));
+            self.images.lock().unwrap().insert(id.clone());
+            Ok(id)
+        }
+        async fn ensure_network(&self, name: &str) -> berth_runtime::Result<()> {
+            self.networks.lock().unwrap().insert(name.into());
+            Ok(())
+        }
+        async fn remove_network(&self, name: &str) -> berth_runtime::Result<()> {
+            self.networks.lock().unwrap().remove(name);
+            Ok(())
+        }
+        async fn remove_volume(&self, name: &str) -> berth_runtime::Result<()> {
+            self.removed_volumes.lock().unwrap().push(name.into());
+            Ok(())
+        }
     }
 
     impl Fake {
@@ -757,20 +1494,38 @@ mod tests {
         fn snapshot(&self) -> Vec<(ContainerInfo, ContainerSpec)> {
             self.containers.lock().unwrap().clone()
         }
+        fn spec(&self, name: &str) -> ContainerSpec {
+            self.snapshot()
+                .into_iter()
+                .find(|(c, _)| c.name == name)
+                .map(|(_, s)| s)
+                .unwrap_or_else(|| panic!("no container {name}"))
+        }
     }
 
     fn engine() -> Arc<Engine<Fake>> {
-        Arc::new(Engine::new(Fake::default(), Store::memory()).without_settle())
+        Arc::new(Engine::new(Fake::default(), Store::memory(), Vault::ephemeral()).without_settle())
     }
 
     async fn wait(engine: &Engine<Fake>, id: u64) -> Job {
-        for _ in 0..200 {
-            if let Some(j) = engine.job(id).filter(|j| j.state != RunState::Running) {
+        for _ in 0..400 {
+            if let Some(j) = engine
+                .job(id)
+                .filter(|j| matches!(j.state, RunState::Ok | RunState::Failed))
+            {
                 return j;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("job {id} did not finish");
+    }
+
+    async fn wait_all(engine: &Engine<Fake>, jobs: &[JobRef]) -> Vec<Job> {
+        let mut out = Vec::new();
+        for j in jobs {
+            out.push(wait(engine, j.job).await);
+        }
+        out
     }
 
     fn input(name: &str, image: &str) -> AppInput {
@@ -780,6 +1535,65 @@ mod tests {
             port: Some(80),
             host_port: None,
             env: BTreeMap::new(),
+        }
+    }
+
+    const SHOP: &str = "\
+schema: 1
+name: shop
+services:
+  web:
+    build: .
+    port: 8080
+    env: { MODE: prod }
+    secrets: [API_KEY]
+    volumes: { uploads: /srv/uploads }
+    depends_on: [db]
+    resources: { memory: 256m, cpus: 0.5 }
+  db:
+    image: postgres:17
+    port: 5432
+    expose: internal
+    command: [postgres, -c, fsync=off]
+    volumes: { pg: /var/lib/postgresql/data }
+";
+
+    async fn build_web(e: &Arc<Engine<Fake>>) -> u64 {
+        let id = e
+            .build(
+                "shop",
+                "web",
+                vec![1, 2, 3],
+                "Dockerfile".into(),
+                BTreeMap::new(),
+            )
+            .unwrap();
+        let job = wait(e, id).await;
+        assert_eq!(job.state, RunState::Ok, "{:?}", job.error);
+        id
+    }
+
+    fn up(e: &Arc<Engine<Fake>>, build: Option<u64>) -> Result<Vec<JobRef>, EngineError> {
+        let builds = build
+            .map(|b| BTreeMap::from([("web".to_string(), b)]))
+            .unwrap_or_default();
+        e.apply_project(
+            "shop",
+            ProjectInput {
+                file: SHOP.into(),
+                builds,
+            },
+            "owner@test",
+        )
+        .map(|(_, jobs)| jobs)
+    }
+
+    async fn shop_running(e: &Arc<Engine<Fake>>) {
+        e.set_secret("shop", "API_KEY", "one", "owner@test")
+            .unwrap();
+        let build = build_web(e).await;
+        for job in wait_all(e, &up(e, Some(build)).unwrap()).await {
+            assert_eq!(job.state, RunState::Ok, "{}: {:?}", job.app, job.error);
         }
     }
 
@@ -806,11 +1620,29 @@ mod tests {
         let (info, spec) = &all[0];
         assert_eq!(info.state, ContainerState::Running);
         assert_eq!(spec.name, "berth-web");
+        assert_eq!(spec.network, None);
         let port = spec.port.as_ref().unwrap();
         assert_eq!(port.host_ip, LOCALHOST);
         assert_eq!(Some(port.host), app.host_port);
-        let v = e.view("web").await.unwrap();
+        let v = e.app_view("web").await.unwrap();
         assert_eq!(v.status, "running");
+    }
+
+    #[test]
+    fn spec_hash_of_plain_apps_is_unchanged() {
+        // Containers from earlier versions must not be replaced after an upgrade.
+        let app = App {
+            name: "web".into(),
+            image: "nginx".into(),
+            port: Some(80),
+            host_port: Some(20000),
+            env: BTreeMap::from([("A".into(), "1".into())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            spec_for(&app, &BTreeMap::new()).labels[LABEL_SPEC],
+            fnv("nginx\0Some(80)\0Some(20000)\0A=1")
+        );
     }
 
     #[tokio::test]
@@ -849,7 +1681,7 @@ mod tests {
         let id = e.set_desired("web", Desired::Stopped).unwrap();
         assert_eq!(wait(&e, id).await.state, RunState::Ok);
         assert_eq!(e.runtime.snapshot()[0].0.state, ContainerState::Exited);
-        assert_eq!(e.view("web").await.unwrap().status, "stopped");
+        assert_eq!(e.app_view("web").await.unwrap().status, "stopped");
 
         let id = e.set_desired("web", Desired::Running).unwrap();
         assert_eq!(wait(&e, id).await.state, RunState::Ok);
@@ -863,7 +1695,10 @@ mod tests {
         let id = e.delete("web").unwrap();
         assert_eq!(wait(&e, id).await.state, RunState::Ok);
         assert!(e.runtime.snapshot().is_empty());
-        assert!(matches!(e.view("web").await, Err(EngineError::NotFound(_))));
+        assert!(matches!(
+            e.app_view("web").await,
+            Err(EngineError::NotFound(_))
+        ));
     }
 
     #[tokio::test]
@@ -873,16 +1708,14 @@ mod tests {
         wait(&e, id).await;
         let cid = e.runtime.snapshot()[0].0.id.clone();
         e.runtime.remove(&cid).await.unwrap();
-        let orphan = spec_for(&App {
-            name: "gone".into(),
-            image: "x".into(),
-            port: None,
-            host_port: None,
-            env: BTreeMap::new(),
-            desired: Desired::Running,
-            created_at: 0,
-            updated_at: 0,
-        });
+        let orphan = spec_for(
+            &App {
+                name: "gone".into(),
+                image: "x".into(),
+                ..Default::default()
+            },
+            &BTreeMap::new(),
+        );
         e.runtime.create(&orphan).await.unwrap();
 
         e.reconcile_all().await.unwrap();
@@ -912,5 +1745,202 @@ mod tests {
         let mut env = input("c", "nginx");
         env.env.insert("1BAD".into(), "x".into());
         assert!(matches!(e.apply(env), Err(EngineError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn project_needs_secrets_and_a_build() {
+        let e = engine();
+        let err = up(&e, None).unwrap_err();
+        assert!(
+            matches!(&err, EngineError::BadRequest(m) if m.contains("berth secrets set shop API_KEY")),
+            "{err:?}"
+        );
+        e.set_secret("shop", "API_KEY", "s3cret", "owner@test")
+            .unwrap();
+        let err = up(&e, None).unwrap_err();
+        assert!(
+            matches!(&err, EngineError::BadRequest(m) if m.contains("berth up in the project folder")),
+            "{err:?}"
+        );
+        assert!(e.store.project("shop").unwrap().is_none());
+        assert!(e.store.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn project_up_wires_network_volumes_secrets_and_limits() {
+        let e = engine();
+        e.set_secret("shop", "API_KEY", "s3cret", "owner@test")
+            .unwrap();
+        let build = build_web(&e).await;
+        let jobs = up(&e, Some(build)).unwrap();
+        let order: Vec<_> = jobs.iter().map(|j| j.app.as_str()).collect();
+        assert_eq!(order, ["shop-db", "shop-web"]);
+        for job in wait_all(&e, &jobs).await {
+            assert_eq!(job.state, RunState::Ok, "{}: {:?}", job.app, job.error);
+        }
+        assert_eq!(
+            *e.runtime.pulls.lock().unwrap(),
+            ["postgres:17"],
+            "built images are not pulled"
+        );
+
+        let db = e.runtime.spec("berth-shop-db");
+        assert_eq!(db.port, None, "internal services get no host port");
+        assert_eq!(db.command.as_deref().unwrap()[0], "postgres");
+        assert_eq!(
+            db.network,
+            Some(NetworkAttach {
+                name: "berth-shop".into(),
+                alias: "db".into()
+            })
+        );
+        assert_eq!(
+            db.mounts,
+            [(
+                "berth-shop-pg".to_string(),
+                "/var/lib/postgresql/data".to_string()
+            )]
+        );
+
+        let web = e.runtime.spec("berth-shop-web");
+        assert!(web.image.starts_with("sha256:"));
+        assert!(web.port.is_some());
+        assert!(web.env.contains(&("API_KEY".into(), "s3cret".into())));
+        assert!(web.env.contains(&("MODE".into(), "prod".into())));
+        assert_eq!(web.memory, Some(256 << 20));
+        assert_eq!(web.nano_cpus, Some(500_000_000));
+
+        let views = e.projects().await.unwrap();
+        assert_eq!(views.len(), 1);
+        assert!(views[0].file.is_none());
+        assert!(views[0].apps.iter().all(|a| a.status == "running"));
+        assert!(e.project("shop").await.unwrap().file.is_some());
+    }
+
+    #[tokio::test]
+    async fn new_secret_value_replaces_the_container() {
+        let e = engine();
+        shop_running(&e).await;
+        let before = e.runtime.spec("berth-shop-web").labels[LABEL_SPEC].clone();
+        assert_eq!(e.app_view("shop-web").await.unwrap().status, "running");
+
+        e.set_secret("shop", "API_KEY", "two", "owner@test")
+            .unwrap();
+        assert_eq!(e.app_view("shop-web").await.unwrap().status, "updating");
+        for job in wait_all(&e, &up(&e, None).unwrap()).await {
+            assert_eq!(job.state, RunState::Ok, "{:?}", job.error);
+        }
+        let web = e.runtime.spec("berth-shop-web");
+        assert_ne!(web.labels[LABEL_SPEC], before);
+        assert!(web.env.contains(&("API_KEY".into(), "two".into())));
+    }
+
+    #[tokio::test]
+    async fn project_apps_are_changed_through_the_project() {
+        let e = engine();
+        shop_running(&e).await;
+        assert!(matches!(e.delete("shop-db"), Err(EngineError::Conflict(_))));
+        assert!(matches!(
+            e.apply(input("shop-db", "nginx")),
+            Err(EngineError::Conflict(_))
+        ));
+        let id = e.restart("shop-db").unwrap();
+        assert_eq!(wait(&e, id).await.state, RunState::Ok);
+
+        e.apply(input("solo-web", "nginx")).unwrap();
+        assert!(matches!(
+            e.build("solo", "web", vec![1], "Dockerfile".into(), BTreeMap::new()),
+            Err(EngineError::Conflict(_))
+        ));
+        assert!(matches!(
+            e.build(
+                "shop",
+                "web",
+                vec![1],
+                "../Dockerfile".into(),
+                BTreeMap::new()
+            ),
+            Err(EngineError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn removed_service_and_down_with_volumes() {
+        let e = engine();
+        shop_running(&e).await;
+
+        let only_db = "schema: 1\nname: shop\nservices:\n  db:\n    image: postgres:17\n    expose: internal\n    volumes: { pg: /data }\n";
+        let (_, jobs) = e
+            .apply_project(
+                "shop",
+                ProjectInput {
+                    file: only_db.into(),
+                    builds: BTreeMap::new(),
+                },
+                "owner@test",
+            )
+            .unwrap();
+        assert_eq!(jobs[0].app, "shop-web");
+        wait_all(&e, &jobs).await;
+        let names: Vec<_> = e
+            .runtime
+            .snapshot()
+            .into_iter()
+            .map(|(c, _)| c.name)
+            .collect();
+        assert_eq!(names, ["berth-shop-db"]);
+
+        let jobs = e.down_project("shop", true).unwrap();
+        let done = wait_all(&e, &jobs).await;
+        assert!(done.iter().all(|j| j.state == RunState::Ok));
+        assert_eq!(done.last().unwrap().action, "cleanup");
+        assert!(e.runtime.snapshot().is_empty());
+        assert!(e.runtime.networks.lock().unwrap().is_empty());
+        assert_eq!(
+            *e.runtime.removed_volumes.lock().unwrap(),
+            ["berth-shop-pg"]
+        );
+        assert!(matches!(
+            e.down_project("shop", false),
+            Err(EngineError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_build_keeps_its_output_and_cannot_be_deployed() {
+        let e = engine();
+        let id = e
+            .build(
+                "shop",
+                "web",
+                Vec::new(),
+                "Dockerfile".into(),
+                BTreeMap::new(),
+            )
+            .unwrap();
+        let job = wait(&e, id).await;
+        assert_eq!(job.state, RunState::Failed);
+        assert_eq!(job.error.as_deref(), Some("empty context"));
+        assert!(job.output[0].starts_with("Step 1/1"));
+        e.set_secret("shop", "API_KEY", "x", "owner@test").unwrap();
+        assert!(matches!(up(&e, Some(id)), Err(EngineError::BadRequest(_))));
+    }
+
+    #[tokio::test]
+    async fn http_status_reads_the_status_line() {
+        let listener = tokio::net::TcpListener::bind((LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for code in ["204 No Content", "503 Unavailable"] {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                    .await;
+            }
+        });
+        assert_eq!(http_status(port, "/health").await, Some(204));
+        assert_eq!(http_status(port, "/health").await, Some(503));
     }
 }

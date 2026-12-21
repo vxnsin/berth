@@ -10,6 +10,8 @@ use serde_json::{Map, Value, json};
 mod account;
 mod client;
 mod config;
+mod context;
+mod project;
 
 use client::{CallError, Client};
 
@@ -59,6 +61,10 @@ struct Job {
     action: String,
     state: String,
     steps: Vec<Step>,
+    #[serde(default)]
+    output: Vec<String>,
+    #[serde(default)]
+    output_lines: usize,
     error: Option<String>,
 }
 
@@ -103,6 +109,10 @@ fn main() -> ExitCode {
         Some("invite") => account::invite(&client, &rest),
         Some("audit") => account::audit(&client, &rest),
         Some("status") => status(&client),
+        Some("validate") => project::validate(&rest),
+        Some("up") => project::up(&client, &rest),
+        Some("down") => project::down(&client, &rest),
+        Some("secrets") => project::secrets(&client, &rest),
         Some("deploy") => deploy(&client, &rest),
         Some("ls" | "apps") => list(&client),
         Some(a @ ("start" | "stop" | "restart")) => action(&client, a, &rest),
@@ -139,6 +149,10 @@ fn usage() -> String {
            start|stop|restart <name>    change whether an app runs\n  \
            rm <name>                    delete an app and its container\n  \
            logs <name> [-f] [--tail n]  print container output\n  \
+           validate [file|folder]       check a berth.yml and show line and reason\n  \
+           up [folder] [-f file]        build and deploy the project in berth.yml\n  \
+           down <project> [--volumes]   remove a project's apps, and its volumes if asked\n  \
+           secrets <project>            list secret names; set <project> <KEY>, rm <project> <KEY>\n  \
            tokens [ls|create|rm]        API tokens: create <name> --scope deploy --expires 30d\n  \
            users [ls|role|rm]           accounts on this harbor (admins)\n  \
            invite <role> [--days n]     print a one-time sign-up link (admins)\n  \
@@ -321,17 +335,35 @@ fn deploy(client: &Client, args: &[String]) -> Out {
 }
 
 fn follow(client: &Client, id: u64) -> Out {
-    let started = Instant::now();
+    follow_titled(client, id, false)
+}
+
+/// Prints a job's steps and build output as they happen, until it ends.
+fn follow_titled(client: &Client, id: u64, title: bool) -> Out {
+    let mut started = None;
     let mut printed = 0;
+    let mut printed_output = 0;
     loop {
         let job: Job = api(client, client.get(&format!("/api/jobs/{id}")))?;
+        if job.state != "queued" && started.is_none() {
+            started = Some(Instant::now());
+            if title {
+                println!("\n{} {}", job.action, job.app);
+            }
+        }
+        let fresh = job.output_lines.saturating_sub(printed_output);
+        for line in &job.output[job.output.len().saturating_sub(fresh)..] {
+            println!("  │ {line}");
+        }
+        printed_output = job.output_lines;
         while printed < job.steps.len() && job.steps[printed].state != "running" {
             let s = &job.steps[printed];
             row(&s.name, &s.detail, &s.state);
             printed += 1;
         }
+        let started = started.unwrap_or_else(Instant::now);
         match job.state.as_str() {
-            "running" => sleep(Duration::from_millis(250)),
+            "queued" | "running" => sleep(Duration::from_millis(250)),
             "ok" => {
                 if job.steps.is_empty() && job.action == "delete" {
                     println!("  deleted {}", job.app);
@@ -389,11 +421,15 @@ fn list(client: &Client) -> Out {
     }
     println!("{:<20} {:<11} {:<30} URL", "NAME", "STATUS", "IMAGE");
     for a in apps {
+        let image = match a.image.strip_prefix("sha256:") {
+            Some(id) => format!("built {}", &id[..id.len().min(12)]),
+            None => a.image,
+        };
         println!(
             "{:<20} {:<11} {:<30} {}",
             a.name,
             a.status,
-            a.image,
+            image,
             a.url.unwrap_or_default()
         );
     }
