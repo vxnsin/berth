@@ -154,7 +154,9 @@ pub fn down(client: &Client, args: &[String]) -> Out {
         follow_titled(client, j.job, true)?;
     }
     if !volumes {
-        println!("\nvolumes are kept; `berth down {name} --volumes` removes them too");
+        println!(
+            "\nits volumes (berth-{name}_*) are kept; `docker volume rm` deletes them, or next time use `berth down {name} --volumes`"
+        );
     }
     Ok(())
 }

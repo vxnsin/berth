@@ -422,7 +422,7 @@ fn list(client: &Client) -> Out {
     println!("{:<20} {:<11} {:<30} URL", "NAME", "STATUS", "IMAGE");
     for a in apps {
         let image = match a.image.strip_prefix("sha256:") {
-            Some(id) => format!("built {}", &id[..id.len().min(12)]),
+            Some(id) => format!("built {}", id.chars().take(12).collect::<String>()),
             None => a.image,
         };
         println!(

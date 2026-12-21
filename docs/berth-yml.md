@@ -61,7 +61,7 @@ All services of a project share a network named `berth-<project>`. On it each se
 
 ## Volumes
 
-A volume is called `berth-<project>-<volume>` in Docker. Two services that mount a volume with the same name share it. Volumes stay when a service is removed from berth.yml and when you run `berth down`; `berth down <project> --volumes` removes them.
+A volume is called `berth-<project>_<volume>` in Docker. Two services that mount a volume with the same name share it. Volumes stay when a service is removed from berth.yml and when you run `berth down`. `berth down <project> --volumes` removes every volume of the project, including those of services that were removed earlier.
 
 ## Secrets
 

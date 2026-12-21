@@ -77,6 +77,10 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         .mode(0o600)
         .open(path)?;
     f.write_all(data)
+        .and_then(|_| f.sync_all())
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(path);
+        })
 }
 
 #[cfg(not(unix))]
@@ -87,6 +91,10 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         .create_new(true)
         .open(path)?;
     f.write_all(data)
+        .and_then(|_| f.sync_all())
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(path);
+        })
 }
 
 #[cfg(test)]

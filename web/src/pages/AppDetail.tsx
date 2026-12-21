@@ -183,7 +183,16 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
                 </div>
                 <div>
                   <dt>port</dt>
-                  <dd>{a.port ? <>{a.port} <span className="d">→ 127.0.0.1:{a.host_port}</span></> : <span className="d">none</span>}</dd>
+                  <dd>
+                    {a.port ? (
+                      <>
+                        {a.port}
+                        {a.host_port && <span className="d"> → 127.0.0.1:{a.host_port}</span>}
+                      </>
+                    ) : (
+                      <span className="d">none</span>
+                    )}
+                  </dd>
                 </div>
                 {a.expose === "internal" && (
                   <div>

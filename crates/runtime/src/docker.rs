@@ -8,8 +8,9 @@ use bollard::models::{
 };
 use bollard::query_parameters::{
     BuildImageOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
-    InspectImageOptions, InspectNetworkOptions, ListContainersOptionsBuilder, LogsOptionsBuilder,
-    RemoveContainerOptionsBuilder, RemoveVolumeOptions, StopContainerOptionsBuilder,
+    InspectImageOptions, InspectNetworkOptions, ListContainersOptionsBuilder, ListVolumesOptions,
+    LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveVolumeOptions,
+    StopContainerOptionsBuilder,
 };
 use futures_util::{StreamExt, TryStreamExt};
 
@@ -308,8 +309,12 @@ impl Runtime for Docker {
             Some(bollard::body_full(bytes::Bytes::from(req.context))),
         );
         let mut partial = String::new();
+        let mut built = None;
         while let Some(item) = stream.next().await {
             let info = item.map_err(map_err)?;
+            if let Some(id) = info.aux.and_then(|a| a.id) {
+                built = Some(id);
+            }
             if let Some(detail) = info.error_detail {
                 return Err(RuntimeError::Failed(
                     detail.message.unwrap_or_else(|| "build failed".into()),
@@ -327,6 +332,10 @@ impl Runtime for Docker {
         }
         if !partial.trim().is_empty() {
             log(partial.trim_end());
+        }
+        // The tag can move if another build of the same app finishes first; the stream's id cannot.
+        if let Some(id) = built {
+            return Ok(id);
         }
         self.image_id(&req.tag)
             .await?
@@ -370,5 +379,23 @@ impl Runtime for Docker {
                 .await
                 .map_err(map_err),
         )
+    }
+
+    async fn volumes(&self, prefix: &str) -> Result<Vec<String>> {
+        let filters = HashMap::from([("name".to_owned(), vec![prefix.to_owned()])]);
+        let res = self
+            .client()?
+            .list_volumes(Some(ListVolumesOptions {
+                filters: Some(filters),
+            }))
+            .await
+            .map_err(map_err)?;
+        Ok(res
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| v.name)
+            .filter(|n| n.starts_with(prefix))
+            .collect())
     }
 }

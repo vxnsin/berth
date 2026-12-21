@@ -103,7 +103,15 @@ export function ProjectDetail({ name }: { name: string }) {
 
   const down = () =>
     a.run(async () => {
-      await api.down(name, volumes);
+      const res = await api.down(name, volumes);
+      const ids = new Set(res.jobs.map((j) => j.job));
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 500));
+        const mine = (await api.jobs()).filter((j) => ids.has(j.id));
+        const failed = mine.find((j) => j.state === "failed");
+        if (failed) throw new Error(`${failed.action} ${failed.app} failed: ${failed.error ?? "unknown error"}. Run down again to retry.`);
+        if (mine.length === ids.size && mine.every((j) => j.state === "ok")) break;
+      }
       navigate("/");
     });
 
@@ -135,7 +143,7 @@ export function ProjectDetail({ name }: { name: string }) {
                 </label>
                 <span className="r">remove every service of {name}?</span>
                 <button className="btn danger" disabled={a.busy} onClick={down}>
-                  yes, take it down
+                  {a.busy ? "taking it down…" : "yes, take it down"}
                 </button>
                 <button className="btn" onClick={() => setConfirm(false)}>
                   no

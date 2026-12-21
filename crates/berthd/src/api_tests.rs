@@ -638,3 +638,62 @@ async fn secrets_and_projects_respect_roles() {
     assert_eq!(audit[0]["action"], "secret.set");
     assert_eq!(audit[0]["detail"], "API_KEY");
 }
+
+#[tokio::test]
+async fn removing_services_needs_the_delete_scope() {
+    let app = app();
+    let owner = setup_owner(&app).await;
+    let (status, made, _) = call(
+        &app,
+        "POST",
+        "/api/tokens",
+        Some(json!({ "name": "ci", "scopes": ["read", "deploy"] })),
+        Auth::Bearer(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let deploy = made["token"].as_str().unwrap().to_owned();
+
+    let both = json!({ "file": "schema: 1\nname: duo\nservices:\n  a:\n    image: nginx\n  b:\n    image: nginx\n" });
+    let only_a = json!({ "file": "schema: 1\nname: duo\nservices:\n  a:\n    image: nginx\n" });
+    let (status, body, _) = call(
+        &app,
+        "PUT",
+        "/api/projects/duo",
+        Some(both.clone()),
+        Auth::Bearer(&deploy),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        "/api/projects/duo",
+        Some(both),
+        Auth::Bearer(&deploy),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "an unchanged file needs no delete scope"
+    );
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        "/api/projects/duo",
+        Some(only_a.clone()),
+        Auth::Bearer(&deploy),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "dropping b removes an app");
+    let (status, _, _) = call(
+        &app,
+        "PUT",
+        "/api/projects/duo",
+        Some(only_a),
+        Auth::Bearer(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+}

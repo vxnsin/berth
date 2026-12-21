@@ -19,6 +19,7 @@
       "description": "The containers of this project, by name.",
       "type": "object",
       "minProperties": 1,
+      "maxProperties": 50,
       "propertyNames": { "$ref": "#/$defs/name" },
       "additionalProperties": { "$ref": "#/$defs/service" }
     }
@@ -26,7 +27,7 @@
   "$defs": {
     "name": {
       "type": "string",
-      "pattern": "^[a-z][a-z0-9-]*$",
+      "pattern": "^[a-z]([a-z0-9-]*[a-z0-9])?$",
       "maxLength": 40
     },
     "envKey": {

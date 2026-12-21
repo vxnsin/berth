@@ -129,14 +129,8 @@ impl From<rusqlite::Error> for EngineError {
 }
 
 enum Task {
-    App {
-        name: String,
-        action: &'static str,
-    },
-    Cleanup {
-        project: String,
-        volumes: Vec<String>,
-    },
+    App { name: String, action: &'static str },
+    Cleanup { project: String, volumes: bool },
 }
 
 impl Task {
@@ -155,8 +149,28 @@ pub struct Engine<R: Runtime> {
     jobs: Mutex<VecDeque<Job>>,
     next_job: AtomicU64,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Projects with a chain of jobs queued or running; the reconciler leaves their apps alone
+    /// so services do not start ahead of what they depend on.
+    busy: Arc<Mutex<HashMap<String, usize>>>,
     events: broadcast::Sender<Event>,
     settle: Duration,
+}
+
+struct Busy {
+    map: Arc<Mutex<HashMap<String, usize>>>,
+    project: String,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap();
+        if let Some(n) = map.get_mut(&self.project) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.project);
+            }
+        }
+    }
 }
 
 /// FNV-1a, stable across builds so an upgrade of berthd does not recreate every container.
@@ -178,8 +192,13 @@ pub fn network_name(project: &str) -> String {
 }
 
 /// Volumes belong to the project, so services of one project can share them by name.
+/// Names never contain `_`, so it keeps project and volume apart.
 pub fn volume_name(app: &App, volume: &str) -> String {
-    format!("berth-{}-{volume}", scope(app))
+    format!("{}{volume}", volume_prefix(scope(app)))
+}
+
+pub fn volume_prefix(scope: &str) -> String {
+    format!("berth-{scope}_")
 }
 
 pub fn scope(app: &App) -> &str {
@@ -259,9 +278,10 @@ fn is_up(c: &ContainerInfo) -> bool {
 }
 
 fn short_image(image: &str) -> &str {
-    image
-        .strip_prefix("sha256:")
-        .map_or(image, |id| &id[..id.len().min(12)])
+    image.strip_prefix("sha256:").map_or(image, |id| {
+        let end = id.char_indices().nth(12).map_or(id.len(), |(i, _)| i);
+        &id[..end]
+    })
 }
 
 /// Status code of a plain HTTP GET on localhost, or None if nothing answered.
@@ -306,6 +326,7 @@ impl<R: Runtime> Engine<R> {
             jobs: Mutex::new(VecDeque::new()),
             next_job: AtomicU64::new(1),
             locks: Mutex::new(HashMap::new()),
+            busy: Arc::default(),
             events,
             settle: Duration::from_secs(2),
         }
@@ -323,6 +344,23 @@ impl<R: Runtime> Engine<R> {
 
     fn emit(&self, event: Event) {
         let _ = self.events.send(event);
+    }
+
+    fn mark_busy(&self, project: &str) -> Busy {
+        *self
+            .busy
+            .lock()
+            .unwrap()
+            .entry(project.to_owned())
+            .or_default() += 1;
+        Busy {
+            map: self.busy.clone(),
+            project: project.to_owned(),
+        }
+    }
+
+    fn is_busy(&self, project: Option<&str>) -> bool {
+        project.is_some_and(|p| self.busy.lock().unwrap().contains_key(p))
     }
 
     fn lock_for(&self, app: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -401,7 +439,13 @@ impl<R: Runtime> Engine<R> {
             let mut jobs = self.jobs.lock().unwrap();
             jobs.push_back(job.clone());
             while jobs.len() > MAX_JOBS {
-                jobs.pop_front();
+                let Some(i) = jobs
+                    .iter()
+                    .position(|j| matches!(j.state, RunState::Ok | RunState::Failed))
+                else {
+                    break;
+                };
+                jobs.remove(i);
             }
         }
         self.emit(Event::Job(Box::new(job)));
@@ -454,7 +498,7 @@ impl<R: Runtime> Engine<R> {
         self.store.secret_revs(scope(app)).unwrap_or_default()
     }
 
-    fn pick_host_port(&self, exclude: &str) -> Result<u16, EngineError> {
+    fn pick_host_port(&self, exclude: &str, reserved: &BTreeSet<u16>) -> Result<u16, EngineError> {
         let used: Vec<u16> = self
             .store
             .list()?
@@ -464,18 +508,28 @@ impl<R: Runtime> Engine<R> {
             .collect();
         HOST_PORTS
             .clone()
-            .find(|p| !used.contains(p) && TcpListener::bind((LOCALHOST, *p)).is_ok())
+            .find(|p| {
+                !used.contains(p)
+                    && !reserved.contains(p)
+                    && TcpListener::bind((LOCALHOST, *p)).is_ok()
+            })
             .ok_or_else(|| {
                 EngineError::Conflict("no free host port between 20000 and 29999".into())
             })
     }
 
-    fn host_port_taken(&self, name: &str, port: u16) -> Result<bool, EngineError> {
-        Ok(self
-            .store
-            .list()?
-            .into_iter()
-            .any(|a| a.name != name && a.host_port == Some(port)))
+    /// Apps of `project` do not count: within a project berth.yml settles who gets which port.
+    fn host_port_taken(
+        &self,
+        name: &str,
+        port: u16,
+        project: Option<&str>,
+    ) -> Result<bool, EngineError> {
+        Ok(self.store.list()?.into_iter().any(|a| {
+            a.name != name
+                && a.host_port == Some(port)
+                && (project.is_none() || a.project.as_deref() != project)
+        }))
     }
 
     /// The given host port, the one the app had, or a free one.
@@ -485,20 +539,25 @@ impl<R: Runtime> Engine<R> {
         port: Option<u16>,
         wanted: Option<u16>,
         existing: Option<&App>,
+        reserved: &BTreeSet<u16>,
     ) -> Result<Option<u16>, EngineError> {
+        let project = existing.and_then(|a| a.project.as_deref());
         match (port, wanted) {
             (None, _) => Ok(None),
             (Some(_), Some(h)) => {
-                if self.host_port_taken(name, h)? {
+                if self.host_port_taken(name, h, project)? {
                     return Err(EngineError::Conflict(format!(
                         "host port {h} is used by another app"
                     )));
                 }
                 Ok(Some(h))
             }
-            (Some(_), None) => match existing.and_then(|a| a.host_port) {
+            (Some(_), None) => match existing
+                .and_then(|a| a.host_port)
+                .filter(|h| !reserved.contains(h))
+            {
                 Some(h) => Ok(Some(h)),
-                None => Ok(Some(self.pick_host_port(name)?)),
+                None => Ok(Some(self.pick_host_port(name, reserved)?)),
             },
         }
     }
@@ -549,8 +608,13 @@ impl<R: Runtime> Engine<R> {
         if let Some(e) = &existing {
             Self::not_in_project(e)?;
         }
-        let host_port =
-            self.host_port_for(&input.name, input.port, input.host_port, existing.as_ref())?;
+        let host_port = self.host_port_for(
+            &input.name,
+            input.port,
+            input.host_port,
+            existing.as_ref(),
+            &BTreeSet::new(),
+        )?;
         let ts = now();
         let app = App {
             name: input.name,
@@ -700,6 +764,7 @@ impl<R: Runtime> Engine<R> {
             .map(|a| (a.name.clone(), a))
             .collect();
 
+        let busy = self.mark_busy(name);
         let revs = self.store.secret_revs(name)?;
         let missing: BTreeSet<&str> = file
             .services
@@ -761,7 +826,7 @@ impl<R: Runtime> Engine<R> {
                 },
             };
             if let Some(h) = s.host_port
-                && self.host_port_taken(&app, h)?
+                && self.host_port_taken(&app, h, Some(name))?
             {
                 return Err(EngineError::Conflict(format!(
                     "host port {h} of '{svc}' is used by another app"
@@ -771,12 +836,17 @@ impl<R: Runtime> Engine<R> {
         }
 
         let ts = now();
+        let mut reserved: BTreeSet<u16> =
+            file.services.values().filter_map(|s| s.host_port).collect();
+        let mut planned = Vec::new();
         for svc in &order {
             let s = &file.services[svc];
             let app_name = app_name(name, svc);
             let old = existing.get(&app_name);
             let port_for_host = s.port.filter(|_| s.expose == Expose::Local);
-            let host_port = self.host_port_for(&app_name, port_for_host, s.host_port, old)?;
+            let host_port =
+                self.host_port_for(&app_name, port_for_host, s.host_port, old, &reserved)?;
+            reserved.extend(host_port);
             let (image, built) = images.remove(svc).unwrap_or_default();
             let app = App {
                 name: app_name,
@@ -800,7 +870,10 @@ impl<R: Runtime> Engine<R> {
                     built,
                 },
             };
-            self.store.upsert(&app)?;
+            planned.push(app);
+        }
+        for app in &planned {
+            self.store.upsert(app)?;
         }
         let mut tasks = Vec::new();
         for gone in existing
@@ -819,8 +892,20 @@ impl<R: Runtime> Engine<R> {
             action: "deploy",
         }));
         self.emit(Event::Apps);
-        let jobs = self.spawn_chain(tasks);
+        let jobs = self.spawn_chain(tasks, Some(busy));
         Ok((file, jobs))
+    }
+
+    /// Whether deploying `file` would remove services the project has now.
+    pub fn removes_services(&self, name: &str, file: &str) -> Result<bool, EngineError> {
+        let Ok(file) = berth_spec::parse(file) else {
+            return Ok(false);
+        };
+        Ok(self.store.apps_of(name)?.iter().any(|a| {
+            a.service
+                .as_ref()
+                .is_none_or(|s| !file.services.contains_key(s))
+        }))
     }
 
     /// Removes every app of a project, its network and, if asked, its volumes.
@@ -832,15 +917,11 @@ impl<R: Runtime> Engine<R> {
         if self.store.project(name)?.is_none() {
             return Err(EngineError::NotFound(format!("no project named '{name}'")));
         }
+        let busy = self.mark_busy(name);
         let apps = self.store.apps_of(name)?;
-        let vols: BTreeSet<String> = if volumes {
-            apps.iter()
-                .flat_map(|a| a.extra.volumes.keys().map(|v| volume_name(a, v)))
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
-        self.store.delete_project(name)?;
+        for a in &apps {
+            self.store.delete(&a.name)?;
+        }
         self.emit(Event::Apps);
         let mut tasks: Vec<Task> = apps
             .into_iter()
@@ -851,21 +932,24 @@ impl<R: Runtime> Engine<R> {
             .collect();
         tasks.push(Task::Cleanup {
             project: name.to_owned(),
-            volumes: vols.into_iter().collect(),
+            volumes,
         });
-        Ok(self.spawn_chain(tasks))
+        Ok(self.spawn_chain(tasks, Some(busy)))
     }
 
     fn spawn_job(self: &Arc<Self>, app: &str, action: &'static str) -> u64 {
-        self.spawn_chain(vec![Task::App {
-            name: app.to_owned(),
-            action,
-        }])[0]
-            .job
+        self.spawn_chain(
+            vec![Task::App {
+                name: app.to_owned(),
+                action,
+            }],
+            None,
+        )[0]
+        .job
     }
 
     /// Runs tasks one after another. After a failed task, later deploys are skipped.
-    fn spawn_chain(self: &Arc<Self>, tasks: Vec<Task>) -> Vec<JobRef> {
+    fn spawn_chain(self: &Arc<Self>, tasks: Vec<Task>, busy: Option<Busy>) -> Vec<JobRef> {
         let planned: Vec<(u64, Task)> = tasks
             .into_iter()
             .map(|t| {
@@ -882,6 +966,7 @@ impl<R: Runtime> Engine<R> {
             .collect();
         let engine = self.clone();
         tokio::spawn(async move {
+            let _busy = busy;
             let mut failed: Option<String> = None;
             for (id, task) in planned {
                 if let (
@@ -902,7 +987,7 @@ impl<R: Runtime> Engine<R> {
                         engine.run_job(id, name, action).await
                     }
                     Task::Cleanup { project, volumes } => {
-                        engine.cleanup(id, project, volumes).await
+                        engine.cleanup(id, project, *volumes).await
                     }
                 };
                 if result.is_err() && failed.is_none() {
@@ -914,7 +999,8 @@ impl<R: Runtime> Engine<R> {
         refs
     }
 
-    async fn cleanup(&self, id: u64, project: &str, volumes: &[String]) -> Result<(), String> {
+    /// The project record goes last, so a failed cleanup can be resumed with another down.
+    async fn cleanup(&self, id: u64, project: &str, volumes: bool) -> Result<(), String> {
         let job = Some(id);
         let net = network_name(project);
         self.step(job, "network", &net);
@@ -923,14 +1009,25 @@ impl<R: Runtime> Engine<R> {
             .await
             .map_err(|e| e.to_string())?;
         self.step_ok(job);
-        for v in volumes {
-            self.step(job, "volume", v);
-            self.runtime
-                .remove_volume(v)
+        if volumes {
+            let names = self
+                .runtime
+                .volumes(&volume_prefix(project))
                 .await
                 .map_err(|e| e.to_string())?;
-            self.step_ok(job);
+            for v in names {
+                self.step(job, "volume", &v);
+                self.runtime
+                    .remove_volume(&v)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.step_ok(job);
+            }
         }
+        self.store
+            .delete_project(project)
+            .map_err(|e| e.to_string())?;
+        self.emit(Event::Apps);
         Ok(())
     }
 
@@ -1006,6 +1103,10 @@ impl<R: Runtime> Engine<R> {
             Some(c) => return Err(self.failure_with_logs(id, &c.status).await),
             None => return Err("container disappeared".into()),
         }
+        self.health(job, app, id).await
+    }
+
+    async fn health(&self, job: Option<u64>, app: &App, id: &str) -> Result<(), String> {
         let (Some(health), Some(port)) = (&app.extra.health, app.host_port) else {
             return Ok(());
         };
@@ -1017,7 +1118,9 @@ impl<R: Runtime> Engine<R> {
         let deadline = Instant::now() + Duration::from_secs(u64::from(health.timeout));
         let mut last = None;
         loop {
-            match http_status(port, &health.http).await {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let probe = tokio::time::timeout(left, http_status(port, &health.http));
+            match probe.await.ok().flatten() {
                 Some(code) if (200..400).contains(&code) => {
                     self.step_ok(job);
                     return Ok(());
@@ -1104,6 +1207,8 @@ impl<R: Runtime> Engine<R> {
                         if job.is_some() {
                             return self.check(job, app, &current.id).await;
                         }
+                    } else if job.is_some() {
+                        return self.health(job, app, &current.id).await;
                     }
                     return Ok(());
                 }
@@ -1177,6 +1282,9 @@ impl<R: Runtime> Engine<R> {
             let Ok(Some(app)) = self.store.get(&app.name) else {
                 continue;
             };
+            if self.is_busy(app.project.as_deref()) {
+                continue;
+            }
             if let Err(e) = self.reconcile_app(&app, None).await {
                 eprintln!("berthd: reconcile {}: {e}", app.name);
             }
@@ -1390,6 +1498,7 @@ mod tests {
         images: Mutex<BTreeSet<String>>,
         networks: Mutex<BTreeSet<String>>,
         removed_volumes: Mutex<Vec<String>>,
+        seen_volumes: Mutex<BTreeSet<String>>,
         next: AtomicU64,
     }
 
@@ -1418,6 +1527,10 @@ mod tests {
             if let Some(n) = &spec.network {
                 assert!(self.networks.lock().unwrap().contains(&n.name));
             }
+            self.seen_volumes
+                .lock()
+                .unwrap()
+                .extend(spec.mounts.iter().map(|(v, _)| v.clone()));
             let id = format!("c{}", self.next.fetch_add(1, Ordering::Relaxed));
             let info = ContainerInfo {
                 id: id.clone(),
@@ -1480,6 +1593,18 @@ mod tests {
         async fn remove_volume(&self, name: &str) -> berth_runtime::Result<()> {
             self.removed_volumes.lock().unwrap().push(name.into());
             Ok(())
+        }
+
+        async fn volumes(&self, prefix: &str) -> berth_runtime::Result<Vec<String>> {
+            let removed = self.removed_volumes.lock().unwrap().clone();
+            let mut seen = self.seen_volumes.lock().unwrap().clone();
+            for (_, spec) in self.containers.lock().unwrap().iter() {
+                seen.extend(spec.mounts.iter().map(|(v, _)| v.clone()));
+            }
+            Ok(seen
+                .into_iter()
+                .filter(|v| v.starts_with(prefix) && !removed.contains(v))
+                .collect())
         }
     }
 
@@ -1797,7 +1922,7 @@ services:
         assert_eq!(
             db.mounts,
             [(
-                "berth-shop-pg".to_string(),
+                "berth-shop_pg".to_string(),
                 "/var/lib/postgresql/data".to_string()
             )]
         );
@@ -1898,12 +2023,40 @@ services:
         assert!(e.runtime.networks.lock().unwrap().is_empty());
         assert_eq!(
             *e.runtime.removed_volumes.lock().unwrap(),
-            ["berth-shop-pg"]
+            ["berth-shop_pg", "berth-shop_uploads"],
+            "volumes of removed services go too"
         );
         assert!(matches!(
             e.down_project("shop", false),
             Err(EngineError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn explicit_host_ports_are_kept_free_for_their_service() {
+        let e = engine();
+        let free = HOST_PORTS
+            .clone()
+            .find(|p| TcpListener::bind((LOCALHOST, *p)).is_ok())
+            .unwrap();
+        let file = format!(
+            "schema: 1\nname: duo\nservices:\n  a:\n    image: nginx\n    port: 80\n  b:\n    image: nginx\n    port: 80\n    host_port: {free}\n"
+        );
+        let (_, jobs) = e
+            .apply_project(
+                "duo",
+                ProjectInput {
+                    file,
+                    builds: BTreeMap::new(),
+                },
+                "owner@test",
+            )
+            .unwrap();
+        wait_all(&e, &jobs).await;
+        let a = e.store.get("duo-a").unwrap().unwrap();
+        let b = e.store.get("duo-b").unwrap().unwrap();
+        assert_eq!(b.host_port, Some(free));
+        assert_ne!(a.host_port, Some(free));
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ app_url=http://127.0.0.1:18080
 cleanup() {
   pkill -f "$bin/berthd" || true
   docker rm -f berth-web berth-broken berth-hello-web berth-hello-api >/dev/null 2>&1 || true
-  docker volume rm berth-hello-data >/dev/null 2>&1 || true
+  docker volume rm berth-hello_data >/dev/null 2>&1 || true
   docker network rm berth-hello >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -153,7 +153,7 @@ if "$berth" rm hello-web 2>/dev/null; then fail "rm removed a project app"; fi
 say "down --volumes removes everything"
 "$berth" down hello --volumes
 [ -z "$(docker ps -aq --filter label=berth.managed=true)" ] || fail "containers left after down"
-if docker volume inspect berth-hello-data >/dev/null 2>&1; then fail "volume left after down --volumes"; fi
+if docker volume inspect berth-hello_data >/dev/null 2>&1; then fail "volume left after down --volumes"; fi
 if docker network inspect berth-hello >/dev/null 2>&1; then fail "network left after down"; fi
 
 say "ok"

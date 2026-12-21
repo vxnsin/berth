@@ -142,6 +142,8 @@ pub trait Runtime: Send + Sync + 'static {
     fn ensure_network(&self, name: &str) -> impl Future<Output = Result<()>> + Send;
     fn remove_network(&self, name: &str) -> impl Future<Output = Result<()>> + Send;
     fn remove_volume(&self, name: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Names of the volumes that start with `prefix`.
+    fn volumes(&self, prefix: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
 }
 
 /// Docker pulls every tag of an image when none is given, so default to latest.

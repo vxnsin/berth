@@ -225,6 +225,8 @@ pub fn valid_name(name: &str) -> bool {
         && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-'))
 }
 
+pub const MAX_SERVICES: usize = 50;
+
 pub fn valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
     matches!(chars.next(), Some('A'..='Z' | 'a'..='z' | '_'))
@@ -321,6 +323,12 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
     if file.services.is_empty() {
         c.at(&["services"], "add at least one service");
     }
+    if file.services.len() > MAX_SERVICES {
+        c.at(
+            &["services"],
+            format!("a project can have at most {MAX_SERVICES} services"),
+        );
+    }
     let mut host_ports: BTreeMap<u16, &str> = BTreeMap::new();
     for (key, s) in &file.services {
         let k = key.as_str();
@@ -364,6 +372,14 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
                 &["services", k, "build"],
                 "build context and dockerfile cannot be empty",
             );
+        }
+        if let Some(Build::Full(b)) = &s.build {
+            for key in b.args.keys().filter(|a| !valid_env_key(a)) {
+                c.at(
+                    &["services", k, "build", "args", key],
+                    format!("'{key}' is not a valid build argument name"),
+                );
+            }
         }
         if s.port == Some(0) {
             c.at(&["services", k, "port"], "port must be between 1 and 65535");
@@ -631,6 +647,16 @@ services:
 
         let p = problems("schema: 1\nname: x\nservices:\n  web:\n    image: a\n    port: eighty\n");
         assert_eq!(p[0].line, 6);
+    }
+
+    #[test]
+    fn build_args_need_variable_names() {
+        let p = problems(
+            "schema: 1\nname: x\nservices:\n  web:\n    build:\n      args:\n        BUILD_MODE: prod\n        BAD-KEY: x\n",
+        );
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0].line, 8);
+        assert!(p[0].message.contains("BAD-KEY"));
     }
 
     #[test]

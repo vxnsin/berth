@@ -110,6 +110,9 @@ async fn up(
 ) -> Result<Response, Failure> {
     p.require(Perm::Deploy)?;
     let Json(input) = body.map_err(|e| bad(e.body_text()))?;
+    if ctx.engine.removes_services(&name, &input.file)? {
+        p.require(Perm::Delete)?;
+    }
     let (file, jobs) = ctx.engine.apply_project(&name, input, &p.user.email)?;
     let ids: Vec<String> = jobs.iter().map(|j| j.job.to_string()).collect();
     p.audit(
@@ -143,7 +146,7 @@ async fn down(
     p.require(Perm::Delete)?;
     let jobs = ctx.engine.down_project(&name, q.volumes)?;
     let detail = if q.volumes {
-        "volumes removed"
+        "volume removal requested"
     } else {
         "volumes kept"
     };
