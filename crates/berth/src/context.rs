@@ -83,17 +83,29 @@ enum Entry {
     Link(String, PathBuf),
 }
 
+#[cfg(test)]
 pub fn pack(dir: &Path, dockerfile: &str) -> Result<Packed, String> {
+    pack_with(dir, dockerfile, &[])
+}
+
+/// Like `pack`, plus generated files that replace files of the same name on disk.
+pub fn pack_with(
+    dir: &Path,
+    dockerfile: &str,
+    extra: &[(String, String)],
+) -> Result<Packed, String> {
     if !dir.is_dir() {
         return Err(format!("build context {} is not a folder", dir.display()));
     }
     let dockerfile = dockerfile.trim_start_matches("./").replace('\\', "/");
-    if !dir.join(&dockerfile).is_file() {
+    let generated = |rel: &str| extra.iter().any(|(n, _)| n == rel);
+    if !dir.join(&dockerfile).is_file() && !generated(&dockerfile) {
         return Err(format!("{} not found in {}", dockerfile, dir.display()));
     }
     let ignore = Ignore::load(dir)?;
     let mut files = Vec::new();
     walk(dir, "", &ignore, &dockerfile, &mut files)?;
+    files.retain(|e| !matches!(e, Entry::File(rel, _) if generated(rel)));
 
     let mut builder = tar::Builder::new(Vec::new());
     let mut bytes = 0u64;
@@ -139,6 +151,16 @@ pub fn pack(dir: &Path, dockerfile: &str) -> Result<Packed, String> {
         let file = fs::File::open(path).map_err(|e| format!("{rel}: {e}"))?;
         builder
             .append_data(&mut header, rel, file)
+            .map_err(|e| format!("{rel}: {e}"))?;
+    }
+    for (rel, content) in extra {
+        count += 1;
+        bytes += content.len() as u64;
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(content.len() as u64);
+        builder
+            .append_data(&mut header, rel, content.as_bytes())
             .map_err(|e| format!("{rel}: {e}"))?;
     }
     let tar = builder.into_inner().map_err(|e| e.to_string())?;

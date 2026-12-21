@@ -3,6 +3,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub mod convert;
+
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_APP_NAME: usize = 40;
 const MIN_MEMORY: i64 = 6 * 1024 * 1024;
@@ -28,7 +30,7 @@ pub struct Service {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_port: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Expose::is_local")]
     pub expose: Expose,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, Scalar>,
@@ -121,6 +123,10 @@ pub enum Expose {
 }
 
 impl Expose {
+    pub fn is_local(&self) -> bool {
+        *self == Expose::Local
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Expose::Local => "local",

@@ -11,6 +11,7 @@ mod account;
 mod client;
 mod config;
 mod context;
+mod import;
 mod project;
 
 use client::{CallError, Client};
@@ -110,6 +111,8 @@ fn main() -> ExitCode {
         Some("audit") => account::audit(&client, &rest),
         Some("status") => status(&client),
         Some("validate") => project::validate(&rest),
+        Some("new") => project::new(&rest),
+        Some("export") => project::export(&client, &rest),
         Some("up") => project::up(&client, &rest),
         Some("down") => project::down(&client, &rest),
         Some("secrets") => project::secrets(&client, &rest),
@@ -150,7 +153,9 @@ fn usage() -> String {
            rm <name>                    delete an app and its container\n  \
            logs <name> [-f] [--tail n]  print container output\n  \
            validate [file|folder]       check a berth.yml and show line and reason\n  \
-           up [folder] [-f file]        build and deploy the project in berth.yml\n  \
+           new [folder] [--name n]      write a berth.yml from werft.yml, compose.yml or a Dockerfile\n  \
+           up [folder] [-f file]        build and deploy berth.yml, or a compose.yml or werft.yml\n  \
+           export <name> [-o file]      print the berth.yml of a project or app\n  \
            down <project> [--volumes]   remove a project's apps, and its volumes if asked\n  \
            secrets <project>            list secret names; set <project> <KEY>, rm <project> <KEY>\n  \
            tokens [ls|create|rm]        API tokens: create <name> --scope deploy --expires 30d\n  \

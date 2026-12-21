@@ -66,6 +66,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/apps", get(list_apps).post(apply))
         .route("/api/apps/{name}", get(get_app).delete(delete_app))
         .route("/api/apps/{name}/logs", get(logs))
+        .route("/api/apps/{name}/export", get(export_app))
         .route("/api/apps/{name}/{action}", post(action))
         .route("/api/jobs", get(list_jobs))
         .route("/api/jobs/{id}", get(get_job))
@@ -140,6 +141,16 @@ async fn get_app(
 ) -> Result<Response, Failure> {
     p.require(Perm::Read)?;
     Ok(Json(ctx.engine.app_view(&name).await?).into_response())
+}
+
+async fn export_app(
+    State(ctx): S,
+    p: Principal,
+    Path(name): Path<String>,
+) -> Result<Response, Failure> {
+    p.require(Perm::Read)?;
+    let text = ctx.engine.export(&name)?;
+    Ok(([(header::CONTENT_TYPE, "text/yaml; charset=utf-8")], text).into_response())
 }
 
 #[derive(Serialize)]
