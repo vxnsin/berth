@@ -1,0 +1,106 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dashboard
+          path: web/dist
+          retention-days: 3
+
+  check:
+    needs: web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dashboard
+          path: web/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  build:
+    needs: web
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, run: true }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, run: true }
+          - { os: ubuntu-latest, target: armv7-unknown-linux-gnueabihf, run: false }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, run: true }
+          - { os: macos-latest, target: aarch64-apple-darwin, run: true }
+          - { os: macos-latest, target: x86_64-apple-darwin, run: false }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dashboard
+          path: web/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: armv7 linker
+        if: matrix.target == 'armv7-unknown-linux-gnueabihf'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf
+          echo "CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: smoke test
+        if: matrix.run
+        shell: bash
+        run: |
+          bin=target/${{ matrix.target }}/release
+          "$bin/berth" version
+          "$bin/berthd" --version
+          "$bin/berthd" --listen 127.0.0.1:7070 &
+          pid=$!
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:7070/api/health && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:7070/ | grep -q '<div id="root">'
+          kill $pid
+      - uses: actions/upload-artifact@v4
+        with:
+          name: berth-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/berth
+            target/${{ matrix.target }}/release/berthd
+            target/${{ matrix.target }}/release/berth.exe
+            target/${{ matrix.target }}/release/berthd.exe
+          if-no-files-found: error
+          retention-days: 7

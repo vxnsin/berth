@@ -1,0 +1,25 @@
+<!doctype html>
+<!-- Source of social-preview.png (1280x640). Render again with:
+     msedge --headless=new --hide-scrollbars --window-size=1280,640 --screenshot=social-preview.png social-preview.html -->
+<html lang="en">
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; width: 1280px; height: 640px; background: #000; overflow: hidden; }
+  body {
+    display: flex; flex-direction: column; justify-content: center; padding: 0 120px; box-sizing: border-box;
+    font-family: "JetBrains Mono", Consolas, monospace; color: #e8e8e8;
+    background:
+      repeating-linear-gradient(transparent 0 2px, rgba(255,255,255,.025) 2px 3px),
+      radial-gradient(ellipse at 30% 50%, rgba(255,42,42,.10), transparent 60%), #000;
+  }
+  img { width: 760px; }
+  p { margin: 44px 0 0; font-size: 30px; color: #8a8a8a; }
+  p b { color: #ff2a2a; font-weight: 400; }
+  .corner { position: absolute; width: 28px; height: 28px; border: 0 solid #ff2a2a; }
+  .tl { top: 40px; left: 40px; border-width: 3px 0 0 3px; }
+  .br { bottom: 40px; right: 40px; border-width: 0 3px 3px 0; }
+</style>
+<div class="corner tl"></div><div class="corner br"></div>
+<img src="wordmark-dark.svg" alt="berth">
+<p><b>~</b> containers on your own machines<span style="color:#ff2a2a">_</span></p>
+</html>
