@@ -1,0 +1,167 @@
+import { useEffect, useState } from "react";
+import { api, useLive } from "../api";
+import { Mosaic } from "../Mosaic";
+import { Link } from "../router";
+import { Box, Status, duration } from "../ui";
+
+export function Overview() {
+  const health = useLive(api.health, 15_000);
+  const apps = useLive(api.apps);
+  const [now, setNow] = useState(Date.now());
+  const [loadedAt, setLoadedAt] = useState(Date.now());
+  useEffect(() => setLoadedAt(Date.now()), [health.data]);
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  const h = health.data;
+  const list = apps.data ?? [];
+  const running = list.filter((a) => a.status === "running").length;
+
+  return (
+    <>
+      <section className="ph">
+        <div className="path">
+          <span className="r">~</span>/harbor
+        </div>
+        <div className="hero a-crt">
+          <Mosaic word="berth" tile={9} />
+        </div>
+      </section>
+
+      <div className="grid2">
+        <Box title="berthd" className="a-scan">
+          <dl className="kv">
+            {!h && !health.error && (
+              <div>
+                <dt>api</dt>
+                <dd className="m">
+                  connecting<span className="cur">_</span>
+                </dd>
+              </div>
+            )}
+            {health.error && (
+              <div>
+                <dt>api</dt>
+                <dd>
+                  <span className="r">offline</span> <span className="d">{health.error}</span>
+                </dd>
+              </div>
+            )}
+            {h && (
+              <>
+                <div>
+                  <dt>version</dt>
+                  <dd>
+                    <b>{h.version}</b> <span className="d">{h.target}</span>
+                  </dd>
+                </div>
+                <div>
+                  <dt>uptime</dt>
+                  <dd>{duration(h.uptime_secs + Math.floor((now - loadedAt) / 1000))}</dd>
+                </div>
+                <div>
+                  <dt>data</dt>
+                  <dd className="m wrap">{h.data_dir}</dd>
+                </div>
+              </>
+            )}
+          </dl>
+        </Box>
+
+        <Box title={h?.runtime.driver ?? "runtime"} className="a-scan">
+          <dl className="kv">
+            {h && h.runtime.ok && (
+              <>
+                <div>
+                  <dt>engine</dt>
+                  <dd>
+                    <span className="ok">online</span>
+                  </dd>
+                </div>
+                <div>
+                  <dt>version</dt>
+                  <dd>
+                    {h.runtime.version} <span className="d">{h.runtime.os}</span>
+                  </dd>
+                </div>
+                <div>
+                  <dt>apps</dt>
+                  <dd>
+                    <b>{running}</b> <span className="d">of {list.length} running</span>
+                  </dd>
+                </div>
+              </>
+            )}
+            {h && !h.runtime.ok && (
+              <div>
+                <dt>engine</dt>
+                <dd>
+                  <span className="r">not reachable</span>
+                  <div className="d wrap">{h.runtime.error}</div>
+                </dd>
+              </div>
+            )}
+            {!h && <div className="d">…</div>}
+          </dl>
+        </Box>
+      </div>
+
+      <Box
+        title="apps"
+        className="a-scan"
+        right={
+          <Link to="/apps/new" className="btn small">
+            + new app
+          </Link>
+        }
+      >
+        {apps.error && <div className="pad r">{apps.error}</div>}
+        {apps.data && list.length === 0 && (
+          <div className="pad empty">
+            <span className="d">no apps yet.</span> <Link to="/apps/new">deploy an image</Link>
+            <span className="d"> or run </span>
+            <code>berth deploy web --image traefik/whoami --port 80</code>
+          </div>
+        )}
+        {list.length > 0 && (
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>name</th>
+                <th>status</th>
+                <th>image</th>
+                <th>address</th>
+              </tr>
+            </thead>
+            <tbody>
+              {list.map((a) => (
+                <tr key={a.name}>
+                  <td>
+                    <Link to={`/apps/${a.name}`} className="name">
+                      {a.name}
+                    </Link>
+                  </td>
+                  <td>
+                    <Status value={a.status} />
+                  </td>
+                  <td className="m">{a.image}</td>
+                  <td>
+                    {a.url ? (
+                      <a href={a.url} target="_blank" rel="noreferrer" className="p">
+                        {a.url.replace("http://", "")}
+                      </a>
+                    ) : (
+                      <span className="d">no port</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Box>
+    </>
+  );
+}

@@ -46,6 +46,25 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  e2e:
+    needs: web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dashboard
+          path: web/dist
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - run: scripts/e2e.sh
+      - name: state after failure
+        if: failure()
+        run: |
+          docker ps -a
+          curl -s http://127.0.0.1:7070/api/jobs || true
+
   build:
     needs: web
     name: build ${{ matrix.target }}

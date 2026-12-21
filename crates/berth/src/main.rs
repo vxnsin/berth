@@ -1,27 +1,113 @@
-use std::process::ExitCode;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+mod client;
+
+use client::{CallError, Client};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TARGET: &str = env!("BERTH_TARGET");
+const DEFAULT_URL: &str = "http://127.0.0.1:7070";
+
+#[derive(Deserialize)]
+struct Health {
+    version: String,
+    data_dir: String,
+    runtime: RuntimeHealth,
+}
+
+#[derive(Deserialize)]
+struct RuntimeHealth {
+    driver: String,
+    ok: bool,
+    version: Option<String>,
+    os: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AppView {
+    name: String,
+    image: String,
+    status: String,
+    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Accepted {
+    job: u64,
+}
+
+#[derive(Deserialize)]
+struct Step {
+    name: String,
+    detail: String,
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct Job {
+    action: String,
+    state: String,
+    steps: Vec<Step>,
+    error: Option<String>,
+}
+
+struct Fail(String);
+
+type Out = Result<(), Fail>;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut url = std::env::var("BERTH_URL").unwrap_or_else(|_| DEFAULT_URL.into());
+    if let Some(i) = args.iter().position(|a| a == "--url") {
+        if i + 1 >= args.len() {
+            eprintln!("berth: --url needs an address");
+            return ExitCode::from(2);
+        }
+        url = args.remove(i + 1);
+        args.remove(i);
+    }
+    let client = Client::new(&url);
+    let cmd = args.first().cloned();
+    let rest = args.get(1..).unwrap_or_default().to_vec();
+    let result = match cmd.as_deref() {
         Some("-V" | "--version") => {
             println!("berth {VERSION}");
-            ExitCode::SUCCESS
+            Ok(())
         }
         Some("version") => {
             println!("berth {VERSION} ({TARGET})");
-            ExitCode::SUCCESS
+            Ok(())
         }
         None | Some("-h" | "--help" | "help") => {
             print!("{}", usage());
-            ExitCode::SUCCESS
+            Ok(())
         }
+        Some("init") => init(&client, &rest),
+        Some("status") => status(&client),
+        Some("deploy") => deploy(&client, &rest),
+        Some("ls" | "apps") => list(&client),
+        Some(a @ ("start" | "stop" | "restart")) => action(&client, a, &rest),
+        Some("rm") => remove(&client, &rest),
+        Some("logs") => logs(&client, &rest),
         Some(other) => {
             eprintln!("berth: unknown command '{other}'\n");
             eprint!("{}", usage());
-            ExitCode::from(2)
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Fail(msg)) => {
+            eprintln!("berth: {msg}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -29,9 +115,305 @@ fn main() -> ExitCode {
 fn usage() -> String {
     format!(
         "berth {VERSION}\n\n\
-         usage: berth <command>\n\n\
+         usage: berth [--url <berthd>] <command>\n\n\
          commands:\n  \
-           version   print version and target\n  \
-           help      show this help\n"
+           init --local                 start berthd on this machine and check Docker\n  \
+           status                       show berthd and the container runtime\n  \
+           deploy <name> --image <img>  create or update an app and run it\n               \
+           [--port <n>] [--host-port <n>] [-e KEY=VALUE]...\n  \
+           ls                           list apps\n  \
+           start|stop|restart <name>    change whether an app runs\n  \
+           rm <name>                    delete an app and its container\n  \
+           logs <name> [-f] [--tail n]  print container output\n  \
+           version                      print version and target\n\n\
+         berth talks to {DEFAULT_URL} unless --url or BERTH_URL says otherwise.\n"
     )
+}
+
+fn api<T>(client: &Client, r: Result<T, CallError>) -> Result<T, Fail> {
+    r.map_err(|e| Fail(e.message(&client.base)))
+}
+
+fn row(name: &str, detail: &str, state: &str) {
+    println!("  {name:<10} {detail:<34} {state}");
+}
+
+fn print_health(h: &Health, client: &Client) {
+    row("berthd", &client.base, &h.version);
+    row("data", &h.data_dir, "ok");
+    if h.runtime.ok {
+        let v = format!(
+            "{} ({})",
+            h.runtime.version.as_deref().unwrap_or("?"),
+            h.runtime.os.as_deref().unwrap_or("?")
+        );
+        row(&h.runtime.driver, &v, "ok");
+    } else {
+        row(&h.runtime.driver, "not reachable", "failed");
+        if let Some(e) = &h.runtime.error {
+            println!("\n  {e}");
+        }
+    }
+}
+
+fn status(client: &Client) -> Out {
+    let h: Health = api(client, client.get("/api/health"))?;
+    print_health(&h, client);
+    Ok(())
+}
+
+fn berthd_path() -> Result<PathBuf, Fail> {
+    let exe = std::env::current_exe().map_err(|e| Fail(format!("cannot find myself: {e}")))?;
+    let path = exe.with_file_name(format!("berthd{}", std::env::consts::EXE_SUFFIX));
+    if path.exists() {
+        Ok(path)
+    } else {
+        Err(Fail(format!(
+            "berthd not found next to berth ({})",
+            path.display()
+        )))
+    }
+}
+
+fn spawn_detached(path: &PathBuf, listen: &str) -> Result<(), Fail> {
+    let mut cmd = Command::new(path);
+    cmd.args(["--listen", listen])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| Fail(format!("cannot start berthd: {e}")))
+}
+
+fn init(client: &Client, args: &[String]) -> Out {
+    if !args.iter().any(|a| a == "--local") {
+        return Err(Fail("berth init needs --local".into()));
+    }
+    let started = match client.get::<Health>("/api/health") {
+        Ok(_) => false,
+        Err(CallError::Unreachable(_)) => {
+            let listen = client
+                .base
+                .strip_prefix("http://")
+                .ok_or_else(|| Fail(format!("{} is not an http:// address", client.base)))?
+                .to_owned();
+            spawn_detached(&berthd_path()?, &listen)?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match client.get::<Health>("/api/health") {
+                    Ok(_) => break,
+                    Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(200)),
+                    Err(e) => {
+                        return Err(Fail(format!(
+                            "berthd did not come up: {}",
+                            e.message(&client.base)
+                        )));
+                    }
+                }
+            }
+            true
+        }
+        Err(e) => return Err(Fail(e.message(&client.base))),
+    };
+    let h: Health = api(client, client.get("/api/health"))?;
+    println!();
+    print_health(&h, client);
+    println!();
+    println!(
+        "  {} {}",
+        if started { "started  " } else { "running  " },
+        client.base
+    );
+    if !h.runtime.ok {
+        return Err(Fail("berth needs a running Docker engine".into()));
+    }
+    Ok(())
+}
+
+fn value_of(args: &[String], i: &mut usize, flag: &str) -> Result<String, Fail> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| Fail(format!("{flag} needs a value")))
+}
+
+fn port(v: &str, flag: &str) -> Result<u16, Fail> {
+    v.parse()
+        .map_err(|_| Fail(format!("{flag} must be a port number, got '{v}'")))
+}
+
+fn deploy(client: &Client, args: &[String]) -> Out {
+    let mut name = None;
+    let mut body = Map::new();
+    let mut env = Map::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--image" => {
+                body.insert("image".into(), json!(value_of(args, &mut i, a)?));
+            }
+            "--port" => {
+                body.insert("port".into(), json!(port(&value_of(args, &mut i, a)?, a)?));
+            }
+            "--host-port" => {
+                body.insert(
+                    "host_port".into(),
+                    json!(port(&value_of(args, &mut i, a)?, a)?),
+                );
+            }
+            "-e" | "--env" => {
+                let kv = value_of(args, &mut i, a)?;
+                let (k, v) = kv
+                    .split_once('=')
+                    .ok_or_else(|| Fail(format!("{a} wants KEY=VALUE, got '{kv}'")))?;
+                env.insert(k.into(), json!(v));
+            }
+            _ if a.starts_with('-') => return Err(Fail(format!("unknown option '{a}'"))),
+            _ if name.is_none() => name = Some(a.to_owned()),
+            _ => return Err(Fail(format!("unexpected argument '{a}'"))),
+        }
+        i += 1;
+    }
+    let name = name.ok_or_else(|| Fail("usage: berth deploy <name> --image <image>".into()))?;
+    if !body.contains_key("image") {
+        return Err(Fail("berth deploy needs --image".into()));
+    }
+    body.insert("name".into(), json!(name));
+    body.insert("env".into(), Value::Object(env));
+    let acc: Accepted = api(client, client.post("/api/apps", Some(&Value::Object(body))))?;
+    follow(client, acc.job)
+}
+
+fn follow(client: &Client, id: u64) -> Out {
+    let started = Instant::now();
+    let mut printed = 0;
+    loop {
+        let job: Job = api(client, client.get(&format!("/api/jobs/{id}")))?;
+        while printed < job.steps.len() && job.steps[printed].state != "running" {
+            let s = &job.steps[printed];
+            row(&s.name, &s.detail, &s.state);
+            printed += 1;
+        }
+        match job.state.as_str() {
+            "running" => sleep(Duration::from_millis(250)),
+            "ok" => {
+                if job.steps.is_empty() {
+                    println!("  nothing to change");
+                } else {
+                    println!(
+                        "\n  {} done in {:.1}s",
+                        job.action,
+                        started.elapsed().as_secs_f32()
+                    );
+                }
+                return Ok(());
+            }
+            _ => {
+                let err = job.error.unwrap_or_else(|| "failed".into());
+                let mut lines = err.lines();
+                let first = lines.next().unwrap_or_default().to_owned();
+                for l in lines {
+                    println!("  | {l}");
+                }
+                return Err(Fail(first));
+            }
+        }
+    }
+}
+
+fn one_name<'a>(args: &'a [String], cmd: &str) -> Result<&'a str, Fail> {
+    match args {
+        [name] => Ok(name),
+        _ => Err(Fail(format!("usage: berth {cmd} <name>"))),
+    }
+}
+
+fn action(client: &Client, cmd: &str, args: &[String]) -> Out {
+    let name = one_name(args, cmd)?;
+    let acc: Accepted = api(
+        client,
+        client.post(&format!("/api/apps/{name}/{cmd}"), None),
+    )?;
+    follow(client, acc.job)
+}
+
+fn remove(client: &Client, args: &[String]) -> Out {
+    let name = one_name(args, "rm")?;
+    let acc: Accepted = api(client, client.delete(&format!("/api/apps/{name}")))?;
+    follow(client, acc.job)
+}
+
+fn list(client: &Client) -> Out {
+    let apps: Vec<AppView> = api(client, client.get("/api/apps"))?;
+    if apps.is_empty() {
+        println!("no apps yet, deploy one with `berth deploy <name> --image <image>`");
+        return Ok(());
+    }
+    println!("{:<20} {:<11} {:<30} URL", "NAME", "STATUS", "IMAGE");
+    for a in apps {
+        println!(
+            "{:<20} {:<11} {:<30} {}",
+            a.name,
+            a.status,
+            a.image,
+            a.url.unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+fn logs(client: &Client, args: &[String]) -> Out {
+    let mut name = None;
+    let mut follow = false;
+    let mut tail = 200usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-f" | "--follow" => follow = true,
+            "--tail" => {
+                let v = value_of(args, &mut i, "--tail")?;
+                tail = v
+                    .parse()
+                    .map_err(|_| Fail(format!("--tail must be a number, got '{v}'")))?;
+            }
+            a if a.starts_with('-') => return Err(Fail(format!("unknown option '{a}'"))),
+            a if name.is_none() => name = Some(a.to_owned()),
+            a => return Err(Fail(format!("unexpected argument '{a}'"))),
+        }
+        i += 1;
+    }
+    let name = name.ok_or_else(|| Fail("usage: berth logs <name> [-f]".into()))?;
+    let mut reader = api(
+        client,
+        client.stream(&format!(
+            "/api/apps/{name}/logs?follow={follow}&tail={tail}"
+        )),
+    )?;
+    let mut out = io::stdout().lock();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                if out.write_all(&buf[..n]).and_then(|_| out.flush()).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(Fail(format!("log stream ended: {e}"))),
+        }
+    }
 }

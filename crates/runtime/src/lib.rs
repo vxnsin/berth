@@ -1,0 +1,142 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+
+use futures_util::Stream;
+
+mod docker;
+
+pub use docker::Docker;
+
+pub const LABEL_MANAGED: &str = "berth.managed";
+pub const LABEL_APP: &str = "berth.app";
+pub const LABEL_SPEC: &str = "berth.spec";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortMap {
+    pub container: u16,
+    pub host: u16,
+    pub host_ip: IpAddr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerSpec {
+    pub name: String,
+    pub image: String,
+    pub env: Vec<(String, String)>,
+    pub port: Option<PortMap>,
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerState {
+    Created,
+    Running,
+    Restarting,
+    Exited,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContainerInfo {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub labels: BTreeMap<String, String>,
+    pub state: ContainerState,
+    pub status: String,
+}
+
+impl ContainerInfo {
+    pub fn app(&self) -> Option<&str> {
+        self.labels.get(LABEL_APP).map(String::as_str)
+    }
+
+    pub fn spec_hash(&self) -> Option<&str> {
+        self.labels.get(LABEL_SPEC).map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeInfo {
+    pub driver: &'static str,
+    pub version: String,
+    pub os: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogLine {
+    pub stream: LogStream,
+    pub text: String,
+}
+
+#[derive(Debug)]
+pub enum RuntimeError {
+    Unavailable(String),
+    NotFound(String),
+    Failed(String),
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RuntimeError::Unavailable(m) => f.write_str(m),
+            RuntimeError::NotFound(m) => write!(f, "not found: {m}"),
+            RuntimeError::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeError {}
+
+pub type Result<T> = std::result::Result<T, RuntimeError>;
+pub type LogStreamBox = Pin<Box<dyn Stream<Item = Result<LogLine>> + Send>>;
+
+pub trait Runtime: Send + Sync + 'static {
+    fn info(&self) -> impl Future<Output = Result<RuntimeInfo>> + Send;
+    fn pull(&self, image: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Only containers carrying the berth.managed label.
+    fn list(&self) -> impl Future<Output = Result<Vec<ContainerInfo>>> + Send;
+    fn create(&self, spec: &ContainerSpec) -> impl Future<Output = Result<String>> + Send;
+    fn start(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
+    fn stop(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
+    fn remove(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
+    fn logs(&self, id: &str, follow: bool, tail: usize) -> LogStreamBox;
+}
+
+/// Docker pulls every tag of an image when none is given, so default to latest.
+pub fn normalize_image(image: &str) -> String {
+    let last = image.rsplit('/').next().unwrap_or(image);
+    if last.contains(':') || last.contains('@') {
+        image.to_owned()
+    } else {
+        format!("{image}:latest")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_gets_latest_only_without_tag() {
+        assert_eq!(normalize_image("nginx"), "nginx:latest");
+        assert_eq!(normalize_image("nginx:alpine"), "nginx:alpine");
+        assert_eq!(
+            normalize_image("localhost:5000/app"),
+            "localhost:5000/app:latest"
+        );
+        assert_eq!(
+            normalize_image("ghcr.io/a/b@sha256:abc"),
+            "ghcr.io/a/b@sha256:abc"
+        );
+    }
+}
