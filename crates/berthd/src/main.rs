@@ -9,7 +9,13 @@ use axum::response::{IntoResponse, Response};
 use berth_runtime::Docker;
 use rust_embed::{EmbeddedFile, RustEmbed};
 
+mod account_api;
+mod accounts;
 mod api;
+#[cfg(test)]
+mod api_tests;
+mod auth;
+mod crypto;
 mod engine;
 mod store;
 
@@ -52,7 +58,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let engine = Arc::new(engine::Engine::new(Docker::connect(), store));
+    let engine = Arc::new(engine::Engine::new(Docker::connect(), store.clone()));
 
     let bg = engine.clone();
     tokio::spawn(async move {
@@ -71,10 +77,24 @@ async fn main() -> ExitCode {
         }
     });
 
+    let pruned = store.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            if let Err(e) = pruned.prune() {
+                eprintln!("berthd: cannot prune sessions: {e}");
+            }
+        }
+    });
+
+    let needs_setup = store.user_count().map(|n| n == 0).unwrap_or(false);
     let ctx = Arc::new(api::Ctx {
         engine,
         started: Instant::now(),
         data_dir: opts.data_dir.clone(),
+        store,
+        throttle: auth::Throttle::default(),
     });
     let app = api::router(ctx).fallback(dashboard);
 
@@ -90,13 +110,27 @@ async fn main() -> ExitCode {
     if Dashboard::get("index.html").is_none() {
         eprintln!("berthd: dashboard not embedded, build web/ before compiling");
     }
+    if needs_setup {
+        println!(
+            "berthd has no accounts yet: open http://{} on this machine or run `berth init --local`",
+            opts.listen
+        );
+    }
+    if !opts.listen.ip().is_loopback() {
+        eprintln!(
+            "berthd: listening beyond this machine without TLS; put a TLS proxy in front before signing in over a network"
+        );
+    }
 
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
-    if let Err(e) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
+    if let Err(e) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
     {
         eprintln!("berthd: {e}");
         return ExitCode::FAILURE;
@@ -130,7 +164,7 @@ fn usage() -> String {
     format!(
         "berthd {VERSION}\n\n\
          usage: berthd [--listen <addr>] [--data <dir>]\n\n  \
-         --listen <addr>   loopback address to bind, default {DEFAULT_LISTEN} (env BERTH_LISTEN)\n  \
+         --listen <addr>   address to bind, default {DEFAULT_LISTEN} (env BERTH_LISTEN)\n  \
          --data <dir>      where berthd keeps its database (env BERTH_DATA)\n"
     )
 }
@@ -173,12 +207,6 @@ fn parse_args(args: Vec<String>) -> Command {
             return Command::Exit(ExitCode::from(2));
         }
     };
-    if !listen.ip().is_loopback() {
-        eprintln!(
-            "berthd: {listen} is not a loopback address; berthd has no sign-in yet and only listens on 127.0.0.1 or ::1"
-        );
-        return Command::Exit(ExitCode::from(2));
-    }
     Command::Run(Options {
         listen,
         data_dir: data_dir.unwrap_or_else(default_data_dir),
@@ -240,11 +268,11 @@ mod tests {
     }
 
     #[test]
-    fn refuses_bad_and_public_addresses() {
+    fn refuses_bad_addresses() {
         assert!(run(&["--listen", "nope"]).is_none());
         assert!(run(&["--listen"]).is_none());
         assert!(run(&["--what"]).is_none());
-        assert!(run(&["--listen", "0.0.0.0:7070"]).is_none());
+        assert!(run(&["--listen", "0.0.0.0:7070"]).is_some());
         assert!(run(&["--listen", "[::1]:7070"]).is_some());
     }
 }

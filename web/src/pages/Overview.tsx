@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import { api, useLive } from "../api";
+import { useMe } from "../auth";
 import { Mosaic } from "../Mosaic";
 import { Link } from "../router";
 import { Box, Status, duration } from "../ui";
 
 export function Overview() {
+  const { can } = useMe();
   const health = useLive(api.health, 15_000);
   const apps = useLive(api.apps);
   const [now, setNow] = useState(Date.now());
@@ -112,17 +114,25 @@ export function Overview() {
         title="apps"
         className="a-scan"
         right={
-          <Link to="/apps/new" className="btn small">
-            + new app
-          </Link>
+          can("deploy") && (
+            <Link to="/apps/new" className="btn small">
+              + new app
+            </Link>
+          )
         }
       >
         {apps.error && <div className="pad r">{apps.error}</div>}
         {apps.data && list.length === 0 && (
           <div className="pad empty">
-            <span className="d">no apps yet.</span> <Link to="/apps/new">deploy an image</Link>
-            <span className="d"> or run </span>
-            <code>berth deploy web --image traefik/whoami --port 80</code>
+            <span className="d">no apps yet.</span>
+            {can("deploy") && (
+              <>
+                {" "}
+                <Link to="/apps/new">deploy an image</Link>
+                <span className="d"> or run </span>
+                <code>berth deploy web --image traefik/whoami --port 80</code>
+              </>
+            )}
           </div>
         )}
         {list.length > 0 && (

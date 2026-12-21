@@ -6,6 +6,8 @@ bin=${BIN:-target/debug}
 export BERTH_URL=http://127.0.0.1:7070
 BERTH_DATA=$(mktemp -d)
 export BERTH_DATA
+export BERTH_CONFIG="$BERTH_DATA/cli.json"
+export BERTH_PASSWORD=e2e-harbor-password
 berth="$bin/berth"
 app_url=http://127.0.0.1:18080
 
@@ -29,8 +31,19 @@ wait_for() {
   fail "$app_url did not answer with '$pattern' within ${seconds}s"
 }
 
-say "init"
-"$berth" init --local
+say "init creates the owner"
+"$berth" init --local --email owner@e2e.test
+"$berth" whoami | grep -q "owner" || fail "init did not sign in as owner"
+
+say "nothing works without signing in"
+if BERTH_TOKEN= BERTH_CONFIG="$BERTH_DATA/none.json" "$berth" ls 2>/dev/null; then fail "ls worked without a token"; fi
+code=$(curl -s -o /dev/null -w '%{http_code}' "$BERTH_URL/api/apps")
+[ "$code" = 401 ] || fail "GET /api/apps without a token answered $code"
+
+say "read-only token cannot deploy"
+read_token=$("$berth" tokens create e2e-read --scope read --expires 1d | head -n1 | tr -d ' ')
+BERTH_TOKEN=$read_token "$berth" ls >/dev/null || fail "read token cannot list apps"
+if BERTH_TOKEN=$read_token "$berth" deploy nope --image traefik/whoami 2>/dev/null; then fail "read token deployed"; fi
 
 say "deploy"
 "$berth" deploy web --image traefik/whoami --port 80 --host-port 18080 -e WHOAMI_NAME=first
@@ -85,5 +98,11 @@ say "rm removes everything"
 left=$(docker ps -aq --filter label=berth.managed=true)
 [ -z "$left" ] || fail "containers left behind: $left"
 "$berth" ls
+
+say "audit log has the deploys"
+audit=$("$berth" audit --action app)
+echo "$audit"
+grep -q "app.deploy" <<<"$audit" || fail "no app.deploy in the audit log"
+grep -q "app.delete" <<<"$audit" || fail "no app.delete in the audit log"
 
 say "ok"

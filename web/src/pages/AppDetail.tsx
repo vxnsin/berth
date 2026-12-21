@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, useEvents, useLive, type Job } from "../api";
 import { Link, navigate } from "../router";
+import { useMe } from "../auth";
 import { Box, JobView, Status, ago } from "../ui";
 
 const MAX_LOG_CHARS = 200_000;
@@ -42,6 +43,7 @@ function useLogs(name: string, enabled: boolean, key: string) {
 }
 
 export function AppDetail({ name, jobParam }: { name: string; jobParam: number | null }) {
+  const { can } = useMe();
   const app = useLive(() => api.app(name), 5_000);
   const [job, setJob] = useState<Job | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -70,7 +72,7 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
   const a = app.data;
   const hasContainer = !!a?.container;
   const logKey = `${a?.container ?? ""}|${job?.state === "ok" ? job.id : ""}`;
-  const logs = useLogs(name, hasContainer, logKey);
+  const logs = useLogs(name, hasContainer && can("logs"), logKey);
 
   useEffect(() => {
     const el = logBox.current;
@@ -115,7 +117,8 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
       {a && (
         <>
           <div className="actions bar">
-            {a.desired === "stopped" ? (
+            {!can("deploy") && <span className="d">your role can look at this app but not change it</span>}
+            {can("deploy") && a.desired === "stopped" ? (
               <button className="btn primary" disabled={busy} onClick={() => run(() => api.action(name, "start"))}>
                 start
               </button>
@@ -124,14 +127,18 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
                 stop
               </button>
             )}
-            <button className="btn" disabled={busy || a.desired === "stopped"} onClick={() => run(() => api.action(name, "restart"))}>
-              restart
-            </button>
-            <Link to={`/apps/new?from=${name}`} className="btn">
-              edit
-            </Link>
+            {can("deploy") && (
+              <>
+                <button className="btn" disabled={busy || a.desired === "stopped"} onClick={() => run(() => api.action(name, "restart"))}>
+                  restart
+                </button>
+                <Link to={`/apps/new?from=${name}`} className="btn">
+                  edit
+                </Link>
+              </>
+            )}
             <span className="spacer" />
-            {confirmDelete ? (
+            {!can("delete") ? null : confirmDelete ? (
               <>
                 <span className="r">delete {name} and its container?</span>
                 <button className="btn danger" onClick={remove}>
@@ -200,6 +207,11 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
             </Box>
           </div>
 
+          {!can("logs") ? (
+            <Box title={`logs · ${name}`}>
+              <div className="pad d">logs can hold secrets, so your role cannot read them</div>
+            </Box>
+          ) : (
           <Box
             title={`logs · ${name}`}
             right={
@@ -219,6 +231,7 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
               {logs.text || <span className="d">{hasContainer ? "waiting for output…" : "no container yet"}</span>}
             </pre>
           </Box>
+          )}
         </>
       )}
     </>
