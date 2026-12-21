@@ -1,70 +1,92 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use axum::extract::State;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::{Json, Router};
+use berth_runtime::Docker;
 use rust_embed::{EmbeddedFile, RustEmbed};
-use serde::Serialize;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-const TARGET: &str = env!("BERTH_TARGET");
+mod api;
+mod engine;
+mod store;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const TARGET: &str = env!("BERTH_TARGET");
 const DEFAULT_LISTEN: &str = "127.0.0.1:7070";
+const RECONCILE_EVERY: Duration = Duration::from_secs(15);
 
 #[derive(RustEmbed)]
 #[folder = "../../web/dist"]
 #[allow_missing = true]
 struct Dashboard;
 
-#[derive(Clone)]
-struct AppState {
-    started: Instant,
-}
-
-#[derive(Serialize)]
-struct Health {
-    version: &'static str,
-    target: &'static str,
-    uptime_secs: u64,
-}
-
-#[derive(Serialize)]
-struct ApiError {
-    error: &'static str,
+struct Options {
+    listen: SocketAddr,
+    data_dir: PathBuf,
 }
 
 enum Command {
-    Run(SocketAddr),
+    Run(Options),
     Exit(ExitCode),
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let listen = match parse_args(std::env::args().skip(1).collect()) {
-        Command::Run(addr) => addr,
+    let opts = match parse_args(std::env::args().skip(1).collect()) {
+        Command::Run(o) => o,
         Command::Exit(code) => return code,
     };
 
-    let state = AppState {
-        started: Instant::now(),
-    };
-    let app = Router::new()
-        .route("/api/health", get(health))
-        .route("/api/{*rest}", get(api_not_found))
-        .fallback(dashboard)
-        .with_state(state);
-
-    let listener = match tokio::net::TcpListener::bind(listen).await {
-        Ok(l) => l,
+    if let Err(e) = std::fs::create_dir_all(&opts.data_dir) {
+        eprintln!("berthd: cannot create {}: {e}", opts.data_dir.display());
+        return ExitCode::FAILURE;
+    }
+    let db = opts.data_dir.join("berth.db");
+    let store = match store::Store::open(&db) {
+        Ok(s) => s,
         Err(e) => {
-            eprintln!("berthd: cannot listen on {listen}: {e}");
+            eprintln!("berthd: cannot open {}: {e}", db.display());
             return ExitCode::FAILURE;
         }
     };
-    println!("berthd {VERSION} listening on http://{listen}");
+    let engine = Arc::new(engine::Engine::new(Docker::connect(), store));
+
+    let bg = engine.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(RECONCILE_EVERY);
+        let mut last_error = String::new();
+        loop {
+            tick.tick().await;
+            match bg.reconcile_all().await {
+                Ok(()) => last_error.clear(),
+                Err(e) if e != last_error => {
+                    eprintln!("berthd: {e}");
+                    last_error = e;
+                }
+                Err(_) => {}
+            }
+        }
+    });
+
+    let ctx = Arc::new(api::Ctx {
+        engine,
+        started: Instant::now(),
+        data_dir: opts.data_dir.clone(),
+    });
+    let app = api::router(ctx).fallback(dashboard);
+
+    let listener = match tokio::net::TcpListener::bind(opts.listen).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("berthd: cannot listen on {}: {e}", opts.listen);
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("berthd {VERSION} listening on http://{}", opts.listen);
+    println!("berthd data in {}", opts.data_dir.display());
     if Dashboard::get("index.html").is_none() {
         eprintln!("berthd: dashboard not embedded, build web/ before compiling");
     }
@@ -82,8 +104,40 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn default_data_dir() -> PathBuf {
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        if let Some(p) = env("LOCALAPPDATA") {
+            return p.join("berth");
+        }
+    } else if cfg!(target_os = "macos") {
+        if let Some(h) = env("HOME") {
+            return h.join("Library/Application Support/berth");
+        }
+    } else if let Some(p) = env("XDG_DATA_HOME") {
+        return p.join("berth");
+    } else if let Some(h) = env("HOME") {
+        return h.join(".local/share/berth");
+    }
+    PathBuf::from("berth-data")
+}
+
+fn usage() -> String {
+    format!(
+        "berthd {VERSION}\n\n\
+         usage: berthd [--listen <addr>] [--data <dir>]\n\n  \
+         --listen <addr>   loopback address to bind, default {DEFAULT_LISTEN} (env BERTH_LISTEN)\n  \
+         --data <dir>      where berthd keeps its database (env BERTH_DATA)\n"
+    )
+}
+
 fn parse_args(args: Vec<String>) -> Command {
     let mut listen = std::env::var("BERTH_LISTEN").unwrap_or_else(|_| DEFAULT_LISTEN.into());
+    let mut data_dir = std::env::var_os("BERTH_DATA").map(PathBuf::from);
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -92,45 +146,43 @@ fn parse_args(args: Vec<String>) -> Command {
                 return Command::Exit(ExitCode::SUCCESS);
             }
             "-h" | "--help" => {
-                println!(
-                    "berthd {VERSION}\n\n\
-                     usage: berthd [--listen <addr>]\n\n  \
-                     --listen <addr>   address to bind, default {DEFAULT_LISTEN} (env BERTH_LISTEN)"
-                );
+                print!("{}", usage());
                 return Command::Exit(ExitCode::SUCCESS);
             }
-            "--listen" => match it.next() {
-                Some(v) => listen = v,
-                None => {
-                    eprintln!("berthd: --listen needs an address");
+            "--listen" | "--data" => {
+                let Some(v) = it.next() else {
+                    eprintln!("berthd: {arg} needs a value");
                     return Command::Exit(ExitCode::from(2));
+                };
+                if arg == "--listen" {
+                    listen = v;
+                } else {
+                    data_dir = Some(PathBuf::from(v));
                 }
-            },
+            }
             other => {
                 eprintln!("berthd: unknown argument '{other}'");
                 return Command::Exit(ExitCode::from(2));
             }
         }
     }
-    match listen.parse() {
-        Ok(addr) => Command::Run(addr),
+    let listen: SocketAddr = match listen.parse() {
+        Ok(a) => a,
         Err(_) => {
             eprintln!("berthd: '{listen}' is not an address like {DEFAULT_LISTEN}");
-            Command::Exit(ExitCode::from(2))
+            return Command::Exit(ExitCode::from(2));
         }
+    };
+    if !listen.ip().is_loopback() {
+        eprintln!(
+            "berthd: {listen} is not a loopback address; berthd has no sign-in yet and only listens on 127.0.0.1 or ::1"
+        );
+        return Command::Exit(ExitCode::from(2));
     }
-}
-
-async fn health(State(state): State<AppState>) -> Json<Health> {
-    Json(Health {
-        version: VERSION,
-        target: TARGET,
-        uptime_secs: state.started.elapsed().as_secs(),
+    Command::Run(Options {
+        listen,
+        data_dir: data_dir.unwrap_or_else(default_data_dir),
     })
-}
-
-async fn api_not_found() -> Response {
-    (StatusCode::NOT_FOUND, Json(ApiError { error: "not found" })).into_response()
 }
 
 async fn dashboard(uri: Uri) -> Response {
@@ -173,25 +225,26 @@ fn serve(path: &str, file: EmbeddedFile) -> Response {
 mod tests {
     use super::*;
 
-    fn run_addr(args: &[&str]) -> Option<SocketAddr> {
+    fn run(args: &[&str]) -> Option<Options> {
         match parse_args(args.iter().map(|s| s.to_string()).collect()) {
-            Command::Run(addr) => Some(addr),
+            Command::Run(o) => Some(o),
             Command::Exit(_) => None,
         }
     }
 
     #[test]
-    fn listen_flag_overrides_default() {
-        assert_eq!(
-            run_addr(&["--listen", "0.0.0.0:8080"]),
-            "0.0.0.0:8080".parse().ok()
-        );
+    fn listen_and_data_flags() {
+        let o = run(&["--listen", "127.0.0.1:8080", "--data", "x"]).unwrap();
+        assert_eq!(o.listen, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(o.data_dir, PathBuf::from("x"));
     }
 
     #[test]
-    fn bad_address_exits() {
-        assert_eq!(run_addr(&["--listen", "nope"]), None);
-        assert_eq!(run_addr(&["--listen"]), None);
-        assert_eq!(run_addr(&["--what"]), None);
+    fn refuses_bad_and_public_addresses() {
+        assert!(run(&["--listen", "nope"]).is_none());
+        assert!(run(&["--listen"]).is_none());
+        assert!(run(&["--what"]).is_none());
+        assert!(run(&["--listen", "0.0.0.0:7070"]).is_none());
+        assert!(run(&["--listen", "[::1]:7070"]).is_some());
     }
 }

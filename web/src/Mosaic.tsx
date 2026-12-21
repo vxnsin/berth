@@ -20,7 +20,7 @@ export function Mosaic({ word, mark = true, tile = 8 }: { word: string; mark?: b
   return (
     <div className="mosaic" style={{ "--t": `${tile}px` } as CSSProperties} role="img" aria-label={word}>
       {parts.map((p, gi) => (
-        <div key={gi} className={p.red ? "glyph red" : "glyph"} data-gap={p.red ? "wide" : undefined}>
+        <div key={gi} className={p.red ? "glyph red" : "glyph"} data-gap={p.red ? "wide" : undefined} aria-hidden="true">
           {glyphs[p.glyph].map((row, y) =>
             [...row].map((c, x) => {
               const i = n++;
