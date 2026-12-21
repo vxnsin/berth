@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+mod account;
 mod client;
+mod config;
 
 use client::{CallError, Client};
 
@@ -18,7 +20,7 @@ const DEFAULT_URL: &str = "http://127.0.0.1:7070";
 #[derive(Deserialize)]
 struct Health {
     version: String,
-    data_dir: String,
+    data_dir: Option<String>,
     runtime: RuntimeHealth,
 }
 
@@ -75,7 +77,8 @@ fn main() -> ExitCode {
         url = args.remove(i + 1);
         args.remove(i);
     }
-    let client = Client::new(&url);
+    let mut client = Client::new(&url, None);
+    client.token = account::token_for(&client.base);
     let cmd = args.first().cloned();
     let rest = args.get(1..).unwrap_or_default().to_vec();
     let result = match cmd.as_deref() {
@@ -91,7 +94,14 @@ fn main() -> ExitCode {
             print!("{}", usage());
             Ok(())
         }
-        Some("init") => init(&client, &rest),
+        Some("init") => init(&mut client, &rest),
+        Some("login") => account::login(&mut client, &rest),
+        Some("logout") => account::logout(&client),
+        Some("whoami") => account::whoami(&client),
+        Some("tokens") => account::tokens(&client, &rest),
+        Some("users") => account::users(&client, &rest),
+        Some("invite") => account::invite(&client, &rest),
+        Some("audit") => account::audit(&client, &rest),
         Some("status") => status(&client),
         Some("deploy") => deploy(&client, &rest),
         Some("ls" | "apps") => list(&client),
@@ -118,7 +128,10 @@ fn usage() -> String {
         "berth {VERSION}\n\n\
          usage: berth [--url <berthd>] <command>\n\n\
          commands:\n  \
-           init --local                 start berthd on this machine and check Docker\n  \
+           init --local [--email <e>]   start berthd here, check Docker, create the owner\n  \
+           login [--email <e>]          sign in and keep a token for this berthd\n  \
+           logout                       revoke that token\n  \
+           whoami                       show who you are signed in as\n  \
            status                       show berthd and the container runtime\n  \
            deploy <name> --image <img>  create or update an app and run it\n               \
            [--port <n>] [--host-port <n>] [-e KEY=VALUE]...\n  \
@@ -126,8 +139,13 @@ fn usage() -> String {
            start|stop|restart <name>    change whether an app runs\n  \
            rm <name>                    delete an app and its container\n  \
            logs <name> [-f] [--tail n]  print container output\n  \
+           tokens [ls|create|rm]        API tokens: create <name> --scope deploy --expires 30d\n  \
+           users [ls|role|rm]           accounts on this harbor (admins)\n  \
+           invite <role> [--days n]     print a one-time sign-up link (admins)\n  \
+           audit [--action a] [--actor e]  who did what (admins)\n  \
            version                      print version and target\n\n\
-         berth talks to {DEFAULT_URL} unless --url or BERTH_URL says otherwise.\n"
+         berth talks to {DEFAULT_URL} unless --url or BERTH_URL says otherwise.\n\
+         BERTH_TOKEN and BERTH_PASSWORD replace the saved token and the password prompt.\n"
     )
 }
 
@@ -141,7 +159,9 @@ fn row(name: &str, detail: &str, state: &str) {
 
 fn print_health(h: &Health, client: &Client) {
     row("berthd", &client.base, &h.version);
-    row("data", &h.data_dir, "ok");
+    if let Some(dir) = &h.data_dir {
+        row("data", dir, "ok");
+    }
     if h.runtime.ok {
         let v = format!(
             "{} ({})",
@@ -199,7 +219,7 @@ fn spawn_detached(path: &PathBuf, listen: &str) -> Result<(), Fail> {
         .map_err(|e| Fail(format!("cannot start berthd: {e}")))
 }
 
-fn init(client: &Client, args: &[String]) -> Out {
+fn init(client: &mut Client, args: &[String]) -> Out {
     if !args.iter().any(|a| a == "--local") {
         return Err(Fail("berth init needs --local".into()));
     }
@@ -238,6 +258,7 @@ fn init(client: &Client, args: &[String]) -> Out {
         if started { "started  " } else { "running  " },
         client.base
     );
+    account::ensure(client, args)?;
     if !h.runtime.ok {
         return Err(Fail("berth needs a running Docker engine".into()));
     }

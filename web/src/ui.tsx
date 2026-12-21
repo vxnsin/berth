@@ -65,6 +65,14 @@ export function duration(secs: number) {
   return `${d > 0 ? `${d}d ` : ""}${pad(h)}:${pad(m)}:${pad(s)}`;
 }
 
+export function until(ts: number) {
+  const s = ts - Math.floor(Date.now() / 1000);
+  if (s <= 0) return "expired";
+  if (s < 3600) return `in ${Math.ceil(s / 60)}m`;
+  if (s < 86400) return `in ${Math.floor(s / 3600)}h`;
+  return `in ${Math.floor(s / 86400)}d`;
+}
+
 export function ago(ts: number) {
   const s = Math.max(0, Math.floor(Date.now() / 1000) - ts);
   if (s < 60) return `${s}s ago`;

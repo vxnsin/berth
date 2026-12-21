@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -42,8 +42,9 @@ pub struct App {
     pub updated_at: i64,
 }
 
+#[derive(Clone)]
 pub struct Store {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
 }
 
 pub fn now() -> i64 {
@@ -65,6 +66,7 @@ impl Store {
 
     fn init(conn: Connection) -> rusqlite::Result<Store> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version < 1 {
             conn.execute_batch(
@@ -81,8 +83,11 @@ impl Store {
                 PRAGMA user_version = 1;",
             )?;
         }
+        if version < 2 {
+            conn.execute_batch(crate::accounts::SCHEMA)?;
+        }
         Ok(Store {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
         })
     }
 

@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-berth runs containers on your own machine and keeps them running. You tell it which image to run, and berth pulls it, starts it, publishes its port on localhost and puts it back if the container goes missing. `berthd` is the control plane, a single Rust binary with the dashboard built in. `berth` is the command line. Containers run on Docker.
+berth runs containers on your own machine and keeps them running. You tell it which image to run, and berth pulls it, starts it, publishes its port on localhost and puts it back if the container goes missing. `berthd` is the control plane, a single Rust binary with the dashboard built in. `berth` is the command line. Containers run on Docker. Everyone signs in, and what they may do depends on their role.
 
 <p align="center">
   <img src="assets/dashboard.png" alt="The berth dashboard" width="900">
@@ -19,6 +19,14 @@ $ berth init --local
   docker     27.5.1 (linux)                     ok
 
   started   http://127.0.0.1:7070
+
+  create the owner account for this harbor
+  email: you@example.com
+  password:
+  again:
+
+  account    you@example.com                    owner
+  token      /home/you/.config/berth/cli.json   saved
 
 $ berth deploy web --image traefik/whoami --port 80
   pull       traefik/whoami                     ok
@@ -45,23 +53,50 @@ Ports are published on `127.0.0.1` only. Without `--host-port`, berth picks a fr
 
 Every change runs as a job with steps (`pull`, `create`, `start`, `check`). The CLI prints them as they finish, and the dashboard shows them live. If a container exits during `check`, the job fails and shows its last log lines.
 
+## Accounts
+
+The first account is created on the machine `berthd` runs on, by `berth init --local` or the setup page in the dashboard. It becomes the owner. Everyone after that joins through an invite link.
+
+| role | may |
+| --- | --- |
+| owner | everything, including making or removing other owners |
+| admin | invite people, change roles below owner, read the audit log, revoke anyone's token |
+| developer | deploy, start, stop, restart and delete apps, read logs |
+| viewer | see apps and jobs |
+
+There is always at least one owner. Passwords need 10 characters and are stored as Argon2id hashes. After five wrong sign-ins for an email or address, berthd waits 15 seconds before the next try, and twice as long after every further miss, up to 15 minutes.
+
+Two-factor sign-in uses codes from an authenticator app (TOTP). Turning it on shows ten one-time recovery codes. Each code works once.
+
+The dashboard keeps you signed in with an `HttpOnly`, `SameSite=Strict` cookie that ends after 30 days without use. Changes through a cookie must come from the dashboard's own origin. You can see your sessions with device and address, and sign out of the others.
+
+The CLI and scripts use API tokens. A token has scopes (`read`, `deploy`, `delete`, `admin`) and an optional expiry. It can never do more than its owner's role allows, and a token can only create tokens with its own scopes or fewer. `berth login` creates one for this machine and saves it in `~/.config/berth/cli.json` (`%APPDATA%\berth` on Windows, `~/Library/Application Support/berth` on macOS). berthd only stores a SHA-256 of each token, session and invite.
+
+The audit log records sign-ins, failed sign-ins, deploys, start and stop, deletes, role changes, invites and tokens, with who did it, how (dashboard or which token) and from which address.
+
 ## Commands
 
 | command | |
 | --- | --- |
-| `berth init --local` | start `berthd` in the background if it is not running and check Docker |
+| `berth init --local` | start `berthd` in the background if it is not running, check Docker and create the owner on a new harbor (`--email <e>`) |
+| `berth login`, `logout` | sign in and save a token for this `berthd`, or revoke it |
+| `berth whoami` | your account, role and the scopes of the token in use |
 | `berth status` | `berthd` version, data directory and Docker engine |
 | `berth deploy <name> --image <image>` | create or update an app and run it. Options: `--port <n>`, `--host-port <n>`, `-e KEY=VALUE` (repeatable) |
 | `berth ls` | apps with status and address |
 | `berth start`, `stop`, `restart <name>` | change whether an app runs |
 | `berth rm <name>` | delete an app and its container |
 | `berth logs <name>` | container output, `-f` to follow, `--tail <n>` for more or less history |
+| `berth tokens` | your API tokens. `create <name> --scope deploy --expires 30d`, `rm <id>`, `--all` for everyone's (admins) |
+| `berth users` | accounts on this harbor. `role <email> <role>`, `rm <email>` (admins) |
+| `berth invite <role>` | print a one-time sign-up link, `--days <n>` (1 to 30, default 7) and `--note <text>` (admins) |
+| `berth audit` | the audit log, filtered with `--action app`, `--actor <email>`, `--limit <n>` (admins) |
 
-`berth` talks to `http://127.0.0.1:7070`. Use `--url` or `BERTH_URL` for another address.
+`berth` talks to `http://127.0.0.1:7070`. Use `--url` or `BERTH_URL` for another address. `BERTH_TOKEN` replaces the saved token, and `BERTH_PASSWORD` answers the password prompt, which helps in scripts.
 
 ## Dashboard
 
-Open the address `berthd` listens on. The overview shows `berthd`, the Docker engine and all apps. Each app has a page with its address, environment, the latest job and live logs, plus start, stop, restart, edit and delete. "new app" deploys an image from the browser.
+Open the address `berthd` listens on and sign in. The overview shows `berthd`, the Docker engine and all apps. Each app has a page with its address, environment, the latest job and live logs, plus start, stop, restart, edit and delete. "new app" deploys an image from the browser. Buttons your role does not allow are hidden. Under your name you change your profile and password, turn on two-factor sign-in, see your sessions and manage your tokens. Admins also get "team" (people, roles, invite links, all tokens) and "audit".
 
 The look (black, red, JetBrains Mono, pixel tiles) lives in `web/src/theme.css`. The tile letters are in `web/src/glyphs.json`, and `node scripts/wordmark.mjs` renders the wordmark and icons in `assets/` from them.
 
@@ -76,13 +111,18 @@ berthd --listen 127.0.0.1:7070 --data /path/to/data
 | `--listen <addr>` | `BERTH_LISTEN` | `127.0.0.1:7070` |
 | `--data <dir>` | `BERTH_DATA` | `~/.local/share/berth`, `~/Library/Application Support/berth` on macOS, `%LOCALAPPDATA%\berth` on Windows |
 
-berthd has no sign-in, so it refuses to listen on anything but a loopback address. Docker is found through `DOCKER_HOST`, otherwise the local socket or named pipe.
+berthd speaks plain HTTP. On anything but a loopback address it warns at startup, because passwords and tokens would cross the network unencrypted; put a TLS proxy in front first. Docker is found through `DOCKER_HOST`, otherwise the local socket or named pipe.
 
 ### API
 
+Every route except `/api/health`, `/api/auth/*` and the invite lookup needs either the session cookie or `Authorization: Bearer <token>`.
+
 | method | path | |
 | --- | --- | --- |
-| `GET` | `/api/health` | version, data directory, Docker engine |
+| `GET` | `/api/health` | version and Docker engine, plus the data directory when signed in |
+| `GET` | `/api/auth/state` | whether the harbor still needs its first account, and who you are |
+| `POST` | `/api/auth/setup`, `/api/auth/login` | `{"email", "password", "code", "token_name"}`: with `token_name` the answer holds a new API token, otherwise it sets the cookie |
+| `POST` | `/api/auth/logout` | ends the session or revokes the token in use |
 | `GET` | `/api/apps` | all apps with status |
 | `POST` | `/api/apps` | create or update: `{"name", "image", "port", "host_port", "env"}`, answers `202` with the job id |
 | `GET`, `DELETE` | `/api/apps/{name}` | one app, or delete it |
@@ -90,6 +130,14 @@ berthd has no sign-in, so it refuses to listen on anything but a loopback addres
 | `GET` | `/api/apps/{name}/logs?follow=true&tail=200` | container output as a text stream |
 | `GET` | `/api/jobs`, `/api/jobs/{id}` | recent jobs and their steps |
 | `GET` | `/api/events` | server-sent events: `apps` when something changed, `job` on every job update |
+| `PATCH` | `/api/account` | your name and email |
+| `POST` | `/api/account/password`, `/api/account/totp/{setup,enable,disable}` | password and two-factor sign-in (dashboard sessions only) |
+| `GET`, `DELETE` | `/api/account/sessions`, `/api/account/sessions/{id}` | your sessions; `DELETE` on the list signs out all others |
+| `GET`, `POST`, `DELETE` | `/api/tokens`, `/api/tokens/{id}` | API tokens: `{"name", "scopes", "expires_days"}`; the secret is only in the `POST` answer |
+| `GET`, `PATCH`, `DELETE` | `/api/users`, `/api/users/{id}` | accounts and their roles (admins) |
+| `GET`, `POST`, `DELETE` | `/api/invites`, `/api/invites/{id}` | invite links (admins) |
+| `GET`, `POST` | `/api/invites/lookup/{token}`, `/api/invites/accept` | what an invite is for, and joining with it |
+| `GET` | `/api/audit?action=app&actor=…&before=…&limit=…` | the audit log, newest first (admins) |
 
 ## Platforms
 
@@ -104,7 +152,7 @@ Every push is built in CI for these targets, and the ones not marked "build only
 | `aarch64-apple-darwin` | macOS on Apple silicon |
 | `x86_64-apple-darwin` | macOS on Intel (build only) |
 
-`scripts/e2e.sh` runs the whole app lifecycle against a real Docker engine on Linux in CI. The binaries of each run are attached to it as artifacts.
+`scripts/e2e.sh` runs the whole app lifecycle against a real Docker engine on Linux in CI, signed in through the CLI, and checks that nothing works without a token and a read-only token cannot deploy. The binaries of each run are attached to it as artifacts.
 
 ## Build from source
 

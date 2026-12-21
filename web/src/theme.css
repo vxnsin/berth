@@ -186,3 +186,44 @@ code { color: var(--red-soft); background: #0d0d0d; border: 1px solid var(--line
 @media (max-width: 760px) {
   .grid2, .row2 { grid-template-columns: 1fr; }
 }
+
+.gate { min-height: 100vh; display: grid; place-items: center; }
+.signin { position: relative; z-index: 2; width: min(520px, 94vw); margin: 0 auto; padding: 12vh 0 40px; }
+.signin-mark { display: flex; justify-content: center; margin-bottom: 30px; }
+.signin .box .lead { color: #888; line-height: 1.7; padding-bottom: 0; }
+.signin .form { max-width: none; }
+
+#bar .pill.user { color: #ccc; text-decoration: none; }
+#bar .pill.user:hover, #bar .pill.user.on { color: #fff; }
+#bar button.pill { background: none; border: 0; border-left: 1px solid var(--line); font: inherit; cursor: pointer; }
+#bar button.pill.out:hover { color: var(--red); }
+
+.mt { margin-top: 12px; }
+.right { text-align: right; }
+.nowrap { white-space: nowrap; }
+.actions.end { justify-content: flex-end; }
+.btn.on { border-color: var(--red); color: #fff; }
+.row3 { display: grid; grid-template-columns: 1fr 1fr 2fr; gap: 14px; }
+.sel, .inp {
+  background: #050505; border: 1px solid var(--line); color: var(--fg); font: inherit; padding: 5px 8px; outline: none;
+}
+.form .sel { padding: 8px 10px; }
+.sel:focus, .inp:focus { border-color: var(--red); }
+.sel:disabled { color: #555; }
+.inp { width: 220px; }
+.checks { display: grid; gap: 6px; }
+.check { display: flex !important; align-items: center; gap: 8px; cursor: pointer; }
+.check input { accent-color: var(--red); }
+.made { display: grid; gap: 10px; border-bottom: 1px solid var(--line); background: #070303; }
+.secret { display: block; padding: 10px 12px; border: 1px dashed var(--red-deep); color: #fff; overflow-wrap: anywhere; user-select: all; }
+.codes { margin: 12px 0; padding: 12px 16px; border: 1px dashed var(--red-deep); color: #fff; columns: 2; line-height: 1.8; user-select: all; }
+.qr { width: 200px; height: 200px; padding: 8px; background: #e8e8e8; }
+.qr svg { width: 100%; height: 100%; display: block; }
+.roles { border-top: 1px solid var(--line); }
+.link { background: none; border: 0; color: #fff; font: inherit; cursor: pointer; padding: 0; text-align: left; }
+.link:hover { color: var(--red); }
+
+@media (max-width: 760px) {
+  .row3 { grid-template-columns: 1fr; }
+  #bar .mid { display: none; }
+}

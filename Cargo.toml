@@ -13,3 +13,10 @@ rust-version = "1.88"
 lto = "thin"
 strip = true
 codegen-units = 1
+
+# Password hashing is far too slow unoptimized; tests and debug runs hash a lot.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

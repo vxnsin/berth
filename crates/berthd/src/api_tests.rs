@@ -1,0 +1,512 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::connect_info::MockConnectInfo;
+use axum::http::{HeaderMap, Request, StatusCode, header};
+use berth_runtime::Docker;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::api::{self, Ctx};
+use crate::crypto;
+use crate::engine::Engine;
+use crate::store::{Store, now};
+
+const PW: &str = "harbor-master-1";
+
+enum Auth<'a> {
+    None,
+    Bearer(&'a str),
+    Cookie(&'a str),
+    CookieNoOrigin(&'a str),
+}
+
+fn app_from(peer: [u8; 4]) -> Router {
+    let store = Store::memory();
+    let engine = Arc::new(Engine::new(Docker::connect(), store.clone()));
+    let ctx = Arc::new(Ctx {
+        engine,
+        started: Instant::now(),
+        data_dir: "data".into(),
+        store,
+        throttle: Default::default(),
+    });
+    api::router(ctx).layer(MockConnectInfo(SocketAddr::from((peer, 40000))))
+}
+
+fn app() -> Router {
+    app_from([127, 0, 0, 1])
+}
+
+async fn call(
+    app: &Router,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    auth: Auth<'_>,
+) -> (StatusCode, Value, HeaderMap) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "berth.test");
+    match auth {
+        Auth::None => {}
+        Auth::Bearer(t) => req = req.header(header::AUTHORIZATION, format!("Bearer {t}")),
+        Auth::Cookie(c) => {
+            req = req
+                .header(header::COOKIE, c)
+                .header(header::ORIGIN, "http://berth.test")
+        }
+        Auth::CookieNoOrigin(c) => req = req.header(header::COOKIE, c),
+    }
+    let req = match body {
+        Some(b) => req
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(b.to_string())),
+        None => req.body(Body::empty()),
+    }
+    .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value, headers)
+}
+
+fn cookie_of(headers: &HeaderMap) -> String {
+    headers
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .expect("set-cookie")
+        .to_owned()
+}
+
+async fn setup_owner(app: &Router) -> String {
+    let (status, body, _) = call(
+        app,
+        "POST",
+        "/api/auth/setup",
+        Some(json!({ "email": "owner@berth.test", "password": PW, "token_name": "cli" })),
+        Auth::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["token"].as_str().unwrap().to_owned()
+}
+
+async fn invite_and_join(app: &Router, owner: &str, role: &str, email: &str) -> String {
+    let (status, inv, _) = call(
+        app,
+        "POST",
+        "/api/invites",
+        Some(json!({ "role": role })),
+        Auth::Bearer(owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{inv}");
+    let token = inv["token"].as_str().unwrap();
+    let (status, _, _) = call(
+        app,
+        "GET",
+        &format!("/api/invites/lookup/{token}"),
+        None,
+        Auth::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body, headers) = call(
+        app,
+        "POST",
+        "/api/invites/accept",
+        Some(json!({ "token": token, "email": email, "password": PW })),
+        Auth::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    cookie_of(&headers)
+}
+
+#[tokio::test]
+async fn setup_happens_once_and_only_locally() {
+    let remote = app_from([10, 0, 0, 5]);
+    let (status, _, _) = call(
+        &remote,
+        "POST",
+        "/api/auth/setup",
+        Some(json!({ "email": "a@b.io", "password": PW })),
+        Auth::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let app = app();
+    let (_, state, _) = call(&app, "GET", "/api/auth/state", None, Auth::None).await;
+    assert_eq!(state["setup_required"], true);
+    let (status, _, _) = call(&app, "GET", "/api/apps", None, Auth::None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        "/api/auth/setup",
+        Some(json!({ "email": "owner@berth.test", "password": "short" })),
+        Auth::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let token = setup_owner(&app).await;
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/auth/setup",
+        Some(json!({ "email": "x@berth.test", "password": PW })),
+        Auth::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, apps, _) = call(&app, "GET", "/api/apps", None, Auth::Bearer(&token)).await;
+    assert_eq!((status, apps), (StatusCode::OK, json!([])));
+    let (_, health, _) = call(&app, "GET", "/api/health", None, Auth::None).await;
+    assert!(health.get("data_dir").is_none());
+    let (_, health, _) = call(&app, "GET", "/api/health", None, Auth::Bearer(&token)).await;
+    assert_eq!(health["data_dir"], "data");
+    let (_, state, _) = call(&app, "GET", "/api/auth/state", None, Auth::Bearer(&token)).await;
+    assert_eq!(state["user"]["role"], "owner");
+    assert_eq!(state["user"]["via"], "token cli");
+
+    let (status, _, _) = call(&app, "GET", "/api/apps", None, Auth::Bearer("berth_nope")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn login_cookie_and_origin_check() {
+    let app = app();
+    setup_owner(&app).await;
+    let (status, body, headers) = call(
+        &app,
+        "POST",
+        "/api/auth/login",
+        Some(json!({ "email": "OWNER@berth.test", "password": PW })),
+        Auth::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let set = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(set.contains("HttpOnly") && set.contains("SameSite=Strict"));
+    let cookie = cookie_of(&headers);
+
+    let (status, _, _) = call(&app, "GET", "/api/apps", None, Auth::Cookie(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    let bad_app = json!({ "name": "web", "image": "" });
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/apps",
+        Some(bad_app.clone()),
+        Auth::CookieNoOrigin(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/apps",
+        Some(bad_app),
+        Auth::Cookie(&cookie),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "auth passed, validation failed"
+    );
+
+    let (_, sessions, _) = call(
+        &app,
+        "GET",
+        "/api/account/sessions",
+        None,
+        Auth::Cookie(&cookie),
+    )
+    .await;
+    assert_eq!(sessions[0]["current"], true);
+
+    let (status, _, headers) = call(
+        &app,
+        "POST",
+        "/api/auth/logout",
+        None,
+        Auth::Cookie(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cleared = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(cleared.contains("Max-Age=0"));
+    let (status, _, _) = call(&app, "GET", "/api/apps", None, Auth::Cookie(&cookie)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn wrong_passwords_get_throttled() {
+    let app = app();
+    setup_owner(&app).await;
+    let wrong = json!({ "email": "owner@berth.test", "password": "not the password" });
+    for _ in 0..5 {
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            "/api/auth/login",
+            Some(wrong.clone()),
+            Auth::None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let right = json!({ "email": "owner@berth.test", "password": PW });
+    let (status, body, _) = call(&app, "POST", "/api/auth/login", Some(right), Auth::None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+}
+
+#[tokio::test]
+async fn roles_limit_what_people_can_do() {
+    let app = app();
+    let owner = setup_owner(&app).await;
+    let viewer = invite_and_join(&app, &owner, "viewer", "viewer@berth.test").await;
+
+    let (status, _, _) = call(&app, "GET", "/api/apps", None, Auth::Cookie(&viewer)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        "/api/apps",
+        Some(json!({ "name": "web", "image": "nginx" })),
+        Auth::Cookie(&viewer),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body["error"].as_str().unwrap().contains("viewer"));
+    let (status, _, _) = call(&app, "GET", "/api/users", None, Auth::Cookie(&viewer)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/tokens",
+        Some(json!({ "name": "x", "scopes": ["deploy"] })),
+        Auth::Cookie(&viewer),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, state, _) = call(&app, "GET", "/api/auth/state", None, Auth::Cookie(&viewer)).await;
+    assert_eq!(state["user"]["perms"], json!(["read"]));
+
+    let admin = invite_and_join(&app, &owner, "admin", "admin@berth.test").await;
+    let (_, users, _) = call(&app, "GET", "/api/users", None, Auth::Cookie(&admin)).await;
+    let owner_id = users[0]["id"].as_i64().unwrap();
+    let viewer_id = users[1]["id"].as_i64().unwrap();
+    let (status, _, _) = call(
+        &app,
+        "DELETE",
+        &format!("/api/users/{owner_id}"),
+        None,
+        Auth::Cookie(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "admins cannot remove owners");
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/invites",
+        Some(json!({ "role": "owner" })),
+        Auth::Cookie(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body, _) = call(
+        &app,
+        "PATCH",
+        &format!("/api/users/{viewer_id}"),
+        Some(json!({ "role": "developer" })),
+        Auth::Cookie(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["role"], "developer");
+
+    let (status, body, _) = call(
+        &app,
+        "PATCH",
+        &format!("/api/users/{owner_id}"),
+        Some(json!({ "role": "admin" })),
+        Auth::Bearer(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let (status, log, _) = call(
+        &app,
+        "GET",
+        "/api/audit?action=user",
+        None,
+        Auth::Bearer(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(log[0]["action"], "user.role");
+    assert_eq!(log[0]["actor"], "admin@berth.test");
+}
+
+#[tokio::test]
+async fn token_scopes_never_widen() {
+    let app = app();
+    let owner = setup_owner(&app).await;
+    let (status, made, _) = call(
+        &app,
+        "POST",
+        "/api/tokens",
+        Some(json!({ "name": "ci", "scopes": ["read"], "expires_days": 30 })),
+        Auth::Bearer(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let read = made["token"].as_str().unwrap();
+    assert!(made["info"]["expires_at"].as_i64().unwrap() > now());
+
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        "/api/apps/web/restart",
+        None,
+        Auth::Bearer(read),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body["error"].as_str().unwrap().contains("scope"));
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/tokens",
+        Some(json!({ "name": "wider", "scopes": ["admin"] })),
+        Auth::Bearer(read),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (_, list, _) = call(&app, "GET", "/api/tokens", None, Auth::Bearer(&owner)).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    let id = made["info"]["id"].as_i64().unwrap();
+    let (status, _, _) = call(
+        &app,
+        "DELETE",
+        &format!("/api/tokens/{id}"),
+        None,
+        Auth::Bearer(&owner),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(&app, "GET", "/api/apps", None, Auth::Bearer(read)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn two_factor_sign_in() {
+    let app = app();
+    setup_owner(&app).await;
+    let login = |code: Option<&str>| {
+        let mut b = json!({ "email": "owner@berth.test", "password": PW });
+        if let Some(c) = code {
+            b["code"] = json!(c);
+        }
+        b
+    };
+    let (_, _, headers) = call(
+        &app,
+        "POST",
+        "/api/auth/login",
+        Some(login(None)),
+        Auth::None,
+    )
+    .await;
+    let cookie = cookie_of(&headers);
+
+    let (status, setup, _) = call(
+        &app,
+        "POST",
+        "/api/account/totp/setup",
+        None,
+        Auth::Cookie(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(setup["svg"].as_str().unwrap().contains("<svg"));
+    let secret = crypto::base32_decode(setup["secret"].as_str().unwrap()).unwrap();
+    let code = format!("{:06}", crypto::totp_at(&secret, (now() / 30) as u64));
+    let (status, enabled, _) = call(
+        &app,
+        "POST",
+        "/api/account/totp/enable",
+        Some(json!({ "code": code })),
+        Auth::Cookie(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    let codes = enabled["recovery_codes"].as_array().unwrap();
+    assert_eq!(codes.len(), 10);
+    let recovery = codes[0].as_str().unwrap();
+
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        "/api/auth/login",
+        Some(login(None)),
+        Auth::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["totp"], true);
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/auth/login",
+        Some(login(Some(&code))),
+        Auth::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "a code works only once");
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/auth/login",
+        Some(login(Some(&recovery.to_uppercase()))),
+        Auth::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/auth/login",
+        Some(login(Some(recovery))),
+        Auth::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/account/totp/disable",
+        Some(json!({ "password": PW })),
+        Auth::Cookie(&cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}

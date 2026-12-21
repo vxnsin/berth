@@ -15,13 +15,16 @@ use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::auth::{MaybePrincipal, Perm, Principal, Throttle};
 use crate::engine::{AppInput, Engine, EngineError, Event};
-use crate::store::Desired;
+use crate::store::{Desired, Store};
 
 pub struct Ctx {
     pub engine: Arc<Engine<Docker>>,
     pub started: Instant,
     pub data_dir: PathBuf,
+    pub store: Store,
+    pub throttle: Throttle,
 }
 
 type S = State<Arc<Ctx>>;
@@ -31,7 +34,14 @@ struct ApiError {
     error: String,
 }
 
-pub struct Failure(StatusCode, String);
+pub struct Failure(pub StatusCode, pub String);
+
+impl From<rusqlite::Error> for Failure {
+    fn from(e: rusqlite::Error) -> Self {
+        eprintln!("berthd: database error: {e}");
+        Failure(StatusCode::INTERNAL_SERVER_ERROR, "database error".into())
+    }
+}
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
@@ -60,9 +70,13 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/jobs", get(list_jobs))
         .route("/api/jobs/{id}", get(get_job))
         .route("/api/events", get(events))
+        .merge(crate::account_api::routes())
         .route(
             "/api/{*rest}",
-            get(not_found).post(not_found).delete(not_found),
+            get(not_found)
+                .post(not_found)
+                .delete(not_found)
+                .patch(not_found),
         )
         .with_state(ctx)
 }
@@ -72,7 +86,8 @@ struct Health {
     version: &'static str,
     target: &'static str,
     uptime_secs: u64,
-    data_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_dir: Option<String>,
     runtime: RuntimeHealth,
 }
 
@@ -85,7 +100,7 @@ struct RuntimeHealth {
     error: Option<String>,
 }
 
-async fn health(State(ctx): S) -> Json<Health> {
+async fn health(State(ctx): S, MaybePrincipal(p): MaybePrincipal) -> Json<Health> {
     let runtime = match ctx.engine.runtime.info().await {
         Ok(i) => RuntimeHealth {
             driver: i.driver,
@@ -106,16 +121,22 @@ async fn health(State(ctx): S) -> Json<Health> {
         version: crate::VERSION,
         target: crate::TARGET,
         uptime_secs: ctx.started.elapsed().as_secs(),
-        data_dir: ctx.data_dir.display().to_string(),
+        data_dir: p.map(|_| ctx.data_dir.display().to_string()),
         runtime,
     })
 }
 
-async fn list_apps(State(ctx): S) -> Result<Response, Failure> {
+async fn list_apps(State(ctx): S, p: Principal) -> Result<Response, Failure> {
+    p.require(Perm::Read)?;
     Ok(Json(ctx.engine.views().await?).into_response())
 }
 
-async fn get_app(State(ctx): S, Path(name): Path<String>) -> Result<Response, Failure> {
+async fn get_app(
+    State(ctx): S,
+    p: Principal,
+    Path(name): Path<String>,
+) -> Result<Response, Failure> {
+    p.require(Perm::Read)?;
     Ok(Json(ctx.engine.view(&name).await?).into_response())
 }
 
@@ -128,10 +149,19 @@ struct Accepted<T: Serialize> {
 
 async fn apply(
     State(ctx): S,
+    p: Principal,
     body: Result<Json<AppInput>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, Failure> {
+    p.require(Perm::Deploy)?;
     let Json(input) = body.map_err(|e| Failure(StatusCode::BAD_REQUEST, e.body_text()))?;
+    let name = input.name.clone();
     let (app, job) = ctx.engine.apply(input)?;
+    p.audit(
+        &ctx.store,
+        "app.deploy",
+        &name,
+        &format!("image {}, job {job}", app.image),
+    );
     Ok((
         StatusCode::ACCEPTED,
         Json(Accepted {
@@ -142,8 +172,14 @@ async fn apply(
         .into_response())
 }
 
-async fn delete_app(State(ctx): S, Path(name): Path<String>) -> Result<Response, Failure> {
+async fn delete_app(
+    State(ctx): S,
+    p: Principal,
+    Path(name): Path<String>,
+) -> Result<Response, Failure> {
+    p.require(Perm::Delete)?;
     let job = ctx.engine.delete(&name)?;
+    p.audit(&ctx.store, "app.delete", &name, &format!("job {job}"));
     Ok((
         StatusCode::ACCEPTED,
         Json(Accepted::<()> { job, app: None }),
@@ -153,8 +189,10 @@ async fn delete_app(State(ctx): S, Path(name): Path<String>) -> Result<Response,
 
 async fn action(
     State(ctx): S,
+    p: Principal,
     Path((name, action)): Path<(String, String)>,
 ) -> Result<Response, Failure> {
+    p.require(Perm::Deploy)?;
     let job = match action.as_str() {
         "start" => ctx.engine.set_desired(&name, Desired::Running)?,
         "stop" => ctx.engine.set_desired(&name, Desired::Stopped)?,
@@ -166,6 +204,12 @@ async fn action(
             ));
         }
     };
+    p.audit(
+        &ctx.store,
+        &format!("app.{action}"),
+        &name,
+        &format!("job {job}"),
+    );
     Ok((
         StatusCode::ACCEPTED,
         Json(Accepted::<()> { job, app: None }),
@@ -173,11 +217,13 @@ async fn action(
         .into_response())
 }
 
-async fn list_jobs(State(ctx): S) -> Response {
-    Json(ctx.engine.jobs()).into_response()
+async fn list_jobs(State(ctx): S, p: Principal) -> Result<Response, Failure> {
+    p.require(Perm::Read)?;
+    Ok(Json(ctx.engine.jobs()).into_response())
 }
 
-async fn get_job(State(ctx): S, Path(id): Path<u64>) -> Result<Response, Failure> {
+async fn get_job(State(ctx): S, p: Principal, Path(id): Path<u64>) -> Result<Response, Failure> {
+    p.require(Perm::Read)?;
     ctx.engine
         .job(id)
         .map(|j| Json(j).into_response())
@@ -193,9 +239,11 @@ struct LogQuery {
 
 async fn logs(
     State(ctx): S,
+    p: Principal,
     Path(name): Path<String>,
     Query(q): Query<LogQuery>,
 ) -> Result<Response, Failure> {
+    p.require(Perm::Logs)?;
     let id = ctx.engine.log_container(&name).await?;
     let tail = q.tail.unwrap_or(200).min(10_000);
     let lines = ctx.engine.runtime.logs(&id, q.follow, tail).map(|item| {
@@ -218,7 +266,11 @@ async fn logs(
         .into_response())
 }
 
-async fn events(State(ctx): S) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+async fn events(
+    State(ctx): S,
+    p: Principal,
+) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, Failure> {
+    p.require(Perm::Read)?;
     let rx = ctx.engine.subscribe();
     let stream = stream::unfold(rx, |mut rx| async move {
         let event = match rx.recv().await {
@@ -233,7 +285,7 @@ async fn events(State(ctx): S) -> Sse<impl Stream<Item = Result<SseEvent, Infall
         };
         Some((Ok(event), rx))
     });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20))))
 }
 
 async fn not_found() -> Failure {

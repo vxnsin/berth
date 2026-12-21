@@ -43,7 +43,41 @@ export type AppInput = {
   env: Record<string, string>;
 };
 
-export class ApiError extends Error {}
+export type Role = "owner" | "admin" | "developer" | "viewer";
+export type Scope = "read" | "deploy" | "delete" | "admin";
+export type Perm = "read" | "logs" | "deploy" | "delete" | "admin";
+
+export type User = { id: number; email: string; name: string; role: Role; totp: boolean; created_at: number };
+export type Me = User & { via: string; scopes: Scope[]; perms: Perm[]; recovery_codes_left: number | null };
+export type AuthState = { setup_required: boolean; user: Me | null };
+export type Session = { id: number; created_at: number; last_seen: number; agent: string; ip: string; current: boolean };
+export type Token = {
+  id: number;
+  user_id: number;
+  user: string;
+  name: string;
+  scopes: Scope[];
+  created_at: number;
+  expires_at: number | null;
+  last_used: number | null;
+};
+export type Invite = { id: number; role: Role; note: string; created_by: string | null; created_at: number; expires_at: number };
+export type AuditEntry = { id: number; at: number; actor: string; via: string; action: string; target: string; detail: string; ip: string };
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status = 0, readonly totp = false) {
+    super(message);
+  }
+}
+
+const signedOut = new Set<() => void>();
+/** Called whenever berthd says the session is gone, so the app can show the sign-in page. */
+export function onSignedOut(fn: () => void) {
+  signedOut.add(fn);
+  return () => {
+    signedOut.delete(fn);
+  };
+}
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   let res: Response;
@@ -57,7 +91,10 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
     throw new ApiError("berthd is not reachable");
   }
   const data = await res.json().catch(() => null);
-  if (!res.ok) throw new ApiError(data?.error ?? `berthd answered ${res.status}`);
+  if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/api/auth/")) signedOut.forEach((f) => f());
+    throw new ApiError(data?.error ?? `berthd answered ${res.status}`, res.status, !!data?.totp);
+  }
   return data as T;
 }
 
@@ -70,11 +107,54 @@ export const api = {
   action: (name: string, action: "start" | "stop" | "restart") =>
     call<{ job: number }>("POST", `/api/apps/${encodeURIComponent(name)}/${action}`),
   remove: (name: string) => call<{ job: number }>("DELETE", `/api/apps/${encodeURIComponent(name)}`),
+
+  state: () => call<AuthState>("GET", "/api/auth/state"),
+  setup: (b: { email: string; name?: string; password: string }) => call<{ user: User }>("POST", "/api/auth/setup", b),
+  login: (b: { email: string; password: string; code?: string }) => call<{ user: User }>("POST", "/api/auth/login", b),
+  logout: () => call<{ ok: boolean }>("POST", "/api/auth/logout"),
+
+  profile: (b: { name?: string; email?: string }) => call<User>("PATCH", "/api/account", b),
+  password: (current: string, password: string) =>
+    call<{ ended_sessions: number }>("POST", "/api/account/password", { current, password }),
+  totpSetup: () => call<{ secret: string; uri: string; svg: string }>("POST", "/api/account/totp/setup"),
+  totpEnable: (code: string) => call<{ recovery_codes: string[] }>("POST", "/api/account/totp/enable", { code }),
+  totpDisable: (password: string) => call<{ ok: boolean }>("POST", "/api/account/totp/disable", { password }),
+  sessions: () => call<Session[]>("GET", "/api/account/sessions"),
+  endSession: (id: number) => call<{ ok: boolean }>("DELETE", `/api/account/sessions/${id}`),
+  endOtherSessions: () => call<{ ended_sessions: number }>("DELETE", "/api/account/sessions"),
+
+  tokens: (all = false) => call<Token[]>("GET", all ? "/api/tokens?all=true" : "/api/tokens"),
+  createToken: (b: { name: string; scopes: Scope[]; expires_days?: number }) =>
+    call<{ token: string; info: Token }>("POST", "/api/tokens", b),
+  revokeToken: (id: number) => call<{ ok: boolean }>("DELETE", `/api/tokens/${id}`),
+
+  users: () => call<User[]>("GET", "/api/users"),
+  setRole: (id: number, role: Role) => call<User>("PATCH", `/api/users/${id}`, { role }),
+  removeUser: (id: number) => call<{ ok: boolean }>("DELETE", `/api/users/${id}`),
+  invites: () => call<Invite[]>("GET", "/api/invites"),
+  createInvite: (b: { role: Role; expires_days: number; note: string }) =>
+    call<{ id: number; token: string; path: string; expires_at: number }>("POST", "/api/invites", b),
+  revokeInvite: (id: number) => call<{ ok: boolean }>("DELETE", `/api/invites/${id}`),
+  lookupInvite: (token: string) =>
+    call<{ role: Role; expires_at: number; created_by: string | null }>("GET", `/api/invites/lookup/${encodeURIComponent(token)}`),
+  acceptInvite: (b: { token: string; email: string; name?: string; password: string }) =>
+    call<{ user: User }>("POST", "/api/invites/accept", b),
+
+  audit: (q: { before?: number; action?: string; actor?: string; limit?: number }) => {
+    const p = new URLSearchParams();
+    Object.entries(q).forEach(([k, v]) => v !== undefined && v !== "" && p.set(k, String(v)));
+    return call<AuditEntry[]>("GET", `/api/audit?${p}`);
+  },
 };
 
 type Listener = { apps: () => void; job: (job: Job) => void; open: (open: boolean) => void };
 const listeners = new Set<Partial<Listener>>();
 let source: EventSource | null = null;
+
+export function closeEvents() {
+  source?.close();
+  source = null;
+}
 
 function ensureSource() {
   if (source) return;
