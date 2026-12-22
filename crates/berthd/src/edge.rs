@@ -170,7 +170,7 @@ async fn handle(
     req: Request,
 ) -> Response {
     let peer = peer.ip().to_canonical();
-    let from_here = peer.is_loopback();
+    let from_here = peer.is_loopback() && !came_through_proxy(req.headers());
     let Some(host) = host_of(&req) else {
         return page(StatusCode::BAD_REQUEST, "This request names no host.");
     };
@@ -202,6 +202,13 @@ async fn handle(
             )
         }
     }
+}
+
+/// A TLS proxy on this machine connects from loopback on behalf of anyone.
+fn came_through_proxy(headers: &HeaderMap) -> bool {
+    headers.contains_key(X_FORWARDED_FOR)
+        || headers.contains_key(header::FORWARDED)
+        || headers.contains_key("x-real-ip")
 }
 
 fn page(status: StatusCode, text: &str) -> Response {
@@ -436,12 +443,9 @@ mod tests {
         let upstream = serve(Router::new().fallback(any(echo))).await;
         let mut stopped = app("off", None, 1);
         stopped.desired = Desired::Stopped;
-        let port = edge(vec![
-            app("web", None, upstream),
-            stopped,
-            app("dead", None, 1),
-        ])
-        .await;
+        let mut web = app("web", None, upstream);
+        web.extra.domains = vec!["web.example.com".into()];
+        let port = edge(vec![web, stopped, app("dead", None, 1)]).await;
 
         let res = fetch(port, "WEB.localhost:7080", "").await;
         assert!(
@@ -450,7 +454,7 @@ mod tests {
         );
         let res = fetch(
             port,
-            "web.localhost",
+            "web.example.com",
             "X-Forwarded-For: 9.9.9.9\r\nX-Forwarded-Proto: https\r\nConnection: x-secret\r\nX-Secret: 1\r\n",
         )
         .await;
@@ -473,6 +477,16 @@ mod tests {
                 .await
                 .starts_with("HTTP/1.1 502")
         );
+        for h in [
+            "X-Forwarded-For: 9.9.9.9",
+            "Forwarded: for=9.9.9.9",
+            "X-Real-IP: 9.9.9.9",
+        ] {
+            for host in ["berth.localhost", "web.localhost"] {
+                let res = fetch(port, host, &format!("{h}\r\n")).await;
+                assert!(res.starts_with("HTTP/1.1 404"), "{host} {h}: {res}");
+            }
+        }
         let dash = send(
             port,
             "GET / HTTP/1.1\r\nHost: berth.localhost\r\nConnection: close\r\n\r\n",

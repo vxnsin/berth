@@ -126,7 +126,7 @@ Services in berth.yml can list their own `domains`, such as `notes.example.com`.
 berthd --edge 0.0.0.0:80
 ```
 
-The `.localhost` names and the dashboard still answer only on the machine itself. WebSockets and streamed responses pass through. The proxy speaks HTTP; for HTTPS, put a TLS proxy on the same machine in front of it, and its `X-Forwarded-Proto` reaches the app.
+The `.localhost` names and the dashboard still answer only on the machine itself. WebSockets and streamed responses pass through. The proxy speaks HTTP; for HTTPS, put a TLS proxy on the same machine in front of it, and its `X-Forwarded-Proto` reaches the app. Have it send `X-Forwarded-For` (Caddy and Traefik do, nginx needs `proxy_set_header`): berth uses that header to keep the `.localhost` names and the dashboard closed to visitors who come through it.
 
 ## Accounts
 
