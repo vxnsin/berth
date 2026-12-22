@@ -30,7 +30,7 @@ Then create your account:
 ```console
 $ berth init --local
 
-  berthd     http://127.0.0.1:7070              0.2.0
+  berthd     http://127.0.0.1:7070              0.2.1
   proxy      http://berth.localhost             ok
   docker     27.5.1 (linux)                     ok
 
@@ -88,7 +88,7 @@ When there is a newer release, the dashboard's overview shows it with its notes 
 
 ```console
 $ berth update
-  berth 0.3.0 is out, this is 0.2.0
+  berth 0.3.0 is out, this is 0.2.1
   https://github.com/vxnsin/berth/releases/tag/v0.3.0
 
   downloading

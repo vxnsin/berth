@@ -176,7 +176,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "berth"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "berth-spec",
  "globset",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "berth-runtime"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bollard",
  "bytes",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "berth-spec"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_yaml_ng",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "berthd"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "axum",
