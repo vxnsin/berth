@@ -187,10 +187,7 @@ impl<R: Runtime> Images<R> {
 
     /// Asks the registry of every image once.
     pub async fn check(&self) -> Result<(), EngineError> {
-        let _one = self
-            .checking
-            .try_lock()
-            .map_err(|_| EngineError::Conflict("a check is already running".into()))?;
+        let _one = self.checking.lock().await;
         let images: BTreeSet<String> = self
             .store
             .list()?
