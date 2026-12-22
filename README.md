@@ -11,15 +11,30 @@ berth runs containers on your own machine and keeps them running. You tell it wh
   <img src="assets/dashboard.png" alt="The berth dashboard" width="900">
 </p>
 
+## Install
+
+Linux and Raspberry Pi (64-bit), macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vxnsin/berth/main/install/install.sh | sh
+```
+
+Windows 10 and 11, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/vxnsin/berth/main/install/install.ps1 | iex
+```
+
+Then create your account:
+
 ```console
 $ berth init --local
 
   berthd     http://127.0.0.1:7070              0.1.0
-  data       /home/you/.local/share/berth       ok
-  proxy      http://berth.localhost:7080        ok
+  proxy      http://berth.localhost             ok
   docker     27.5.1 (linux)                     ok
 
-  started   http://127.0.0.1:7070
+  running   http://127.0.0.1:7070
 
   create the owner account for this harbor
   email: you@example.com
@@ -39,8 +54,33 @@ $ berth deploy web --image traefik/whoami --port 80
 
 $ berth ls
 NAME                 STATUS      IMAGE                          URL
-web                  running     traefik/whoami                 http://web.localhost:7080
+web                  running     traefik/whoami                 http://web.localhost
 ```
+
+### What the setup does
+
+| | Linux, Raspberry Pi | macOS | Windows |
+| --- | --- | --- | --- |
+| programs | `/usr/local/bin` | `/usr/local/bin` or `~/.local/bin` | `%LOCALAPPDATA%\Programs\berth` |
+| `berthd` runs as | systemd service, as root | launchd agent of your user | program of your user, from sign-in |
+| data | `/var/lib/berth` | `~/Library/Application Support/berth` | `%LOCALAPPDATA%\berth` |
+| settings | `/etc/berth/berthd.env` | | environment variables of your user |
+| log | `journalctl -u berthd` | `~/Library/Logs/berthd.log` | `%LOCALAPPDATA%\berth\berthd.log` |
+| Docker | installs your distribution's package if it is missing | install Docker Desktop, OrbStack or Colima yourself | install Docker Desktop yourself |
+
+It checks the SHA-256 checksum of what it downloads and changes nothing when that is wrong. Run it again to update; settings, data and containers stay. On a Raspberry Pi whose memory limits are off it adds `cgroup_enable=memory` to `cmdline.txt`, keeps a copy of the file and asks for a reboot. On Linux without systemd it installs the programs and leaves starting `berthd` to you.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vxnsin/berth/main/install/install.sh | sh -s -- --uninstall
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/vxnsin/berth/main/install/install.ps1))) -Uninstall
+```
+
+Uninstalling keeps the data and the containers. `--purge` (`-Purge`) deletes the data too. `--version v0.1.0` installs that release, `--no-docker` leaves Docker alone and `--no-service` only copies the programs.
+
+Every archive carries a build attestation from GitHub: `gh attestation verify berth-x86_64-unknown-linux-musl.tar.gz --repo vxnsin/berth` shows that this repository's workflow built it.
 
 ## How apps run
 
@@ -286,14 +326,13 @@ Every push is built in CI for these targets, and the ones not marked "build only
 
 | target | |
 | --- | --- |
-| `x86_64-unknown-linux-gnu` | Linux x64 |
-| `aarch64-unknown-linux-gnu` | Linux arm64, Raspberry Pi 4 and 5 with a 64-bit OS |
-| `armv7-unknown-linux-gnueabihf` | Linux armv7 (build only) |
+| `x86_64-unknown-linux-musl` | Linux x64, static |
+| `aarch64-unknown-linux-musl` | Linux arm64, static, for Raspberry Pi 4 and 5 with a 64-bit OS |
 | `x86_64-pc-windows-msvc` | Windows x64 |
 | `aarch64-apple-darwin` | macOS on Apple silicon |
 | `x86_64-apple-darwin` | macOS on Intel (build only) |
 
-`scripts/e2e.sh` runs the whole app lifecycle against a real Docker engine on Linux in CI, signed in through the CLI, and checks that nothing works without a token and a read-only token cannot deploy. The binaries of each run are attached to it as artifacts.
+`scripts/e2e.sh` runs the whole app lifecycle against a real Docker engine on Linux in CI, signed in through the CLI, and checks that nothing works without a token and a read-only token cannot deploy. The setup scripts run on Ubuntu (x64 and arm64), macOS and Windows, twice in a row and then uninstalling, and on Debian, Fedora, Arch and Alpine containers. The binaries of each run are attached to it as artifacts.
 
 ## Build from source
 

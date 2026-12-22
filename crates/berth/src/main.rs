@@ -282,6 +282,12 @@ fn init(client: &mut Client, args: &[String]) -> Out {
                 .strip_prefix("http://")
                 .ok_or_else(|| Fail(format!("{} is not an http:// address", client.base)))?
                 .to_owned();
+            // A second berthd under this user would have its own, empty data.
+            if std::path::Path::new("/etc/systemd/system/berthd.service").exists() {
+                return Err(Fail(
+                    "berthd is installed as a service but does not run; start it with: sudo systemctl start berthd".into(),
+                ));
+            }
             spawn_detached(&berthd_path()?, &listen)?;
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
