@@ -34,6 +34,20 @@ pub struct Service {
     pub expose: Expose,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<String>,
+    /// Host names that send visitors to the first of `domains`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirects: Vec<String>,
+    /// Serves this path under the names of the project's main service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strip_path: bool,
+    /// User name → secret that holds the password.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub login: BTreeMap<String, String>,
+    /// Response headers the proxy sets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, Scalar>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -64,6 +78,10 @@ pub struct BuildSpec {
     pub dockerfile: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub args: BTreeMap<String, Scalar>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 fn dot() -> String {
@@ -261,6 +279,52 @@ pub fn valid_domain(host: &str) -> bool {
             .is_some_and(|t| t.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// A path like /api: no slash at the end, nothing that needs escaping.
+pub fn valid_path(path: &str) -> bool {
+    path.len() <= 200
+        && path.strip_prefix('/').is_some_and(|p| {
+            p.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c))
+            })
+        })
+}
+
+/// Response headers a service may not set: they belong to the connection or the body.
+const FIXED_HEADERS: [&str; 9] = [
+    "connection",
+    "content-encoding",
+    "content-length",
+    "keep-alive",
+    "proxy-authenticate",
+    "set-cookie",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+fn valid_header(name: &str, value: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !FIXED_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+        && value.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+}
+
+/// The service that gets the project's own name, out of the published ones without a `path`:
+/// the only one, or the one called web or app.
+pub fn main_service<'a>(services: &[&'a str]) -> Option<&'a str> {
+    match services {
+        [only] => Some(only),
+        _ => ["web", "app"]
+            .iter()
+            .find_map(|n| services.iter().find(|s| *s == n).copied()),
+    }
+}
+
 pub fn valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
     matches!(chars.next(), Some('A'..='Z' | 'a'..='z' | '_'))
@@ -365,6 +429,13 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
     }
     let mut host_ports: BTreeMap<u16, &str> = BTreeMap::new();
     let mut domains: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut routed: BTreeMap<&str, &str> = BTreeMap::new();
+    let candidates: Vec<&str> = file
+        .services
+        .iter()
+        .filter(|(_, s)| s.port.is_some() && s.expose.published() && s.path.is_none())
+        .map(|(k, _)| k.as_str())
+        .collect();
     for (key, s) in &file.services {
         let k = key.as_str();
         if !valid_name(k) {
@@ -448,20 +519,94 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
         if s.expose == Expose::Lan && s.port.is_none() {
             c.at(&["services", k, "expose"], "expose: lan needs a port");
         }
-        for d in &s.domains {
+        if !s.redirects.is_empty() && s.domains.is_empty() {
+            c.at(
+                &["services", k, "redirects"],
+                "redirects go to the first of domains, so add one",
+            );
+        }
+        let served = s.port.is_some() && s.expose.published();
+        match &s.path {
+            Some(_) if !served => c.at(
+                &["services", k, "path"],
+                "path needs a port and expose: local or lan",
+            ),
+            Some(p) if !valid_path(p) => c.at(
+                &["services", k, "path"],
+                format!("'{p}' is not a path like /api"),
+            ),
+            Some(p) => {
+                if let Some(other) = routed.insert(p, k) {
+                    c.at(
+                        &["services", k, "path"],
+                        format!("path {p} is already used by '{other}'"),
+                    );
+                } else if main_service(&candidates).is_none() {
+                    c.at(
+                        &["services", k, "path"],
+                        "path needs a main service to sit under: one published service without a path, or one called web or app",
+                    );
+                }
+            }
+            None if s.strip_path => c.at(&["services", k, "strip_path"], "strip_path needs a path"),
+            None => {}
+        }
+        if !s.login.is_empty() && !served {
+            c.at(
+                &["services", k, "login"],
+                "login needs a port and expose: local or lan",
+            );
+        }
+        for (user, secret) in &s.login {
+            if user.is_empty()
+                || user.len() > 100
+                || !user.chars().all(|c| c.is_ascii_graphic() && c != ':')
+            {
+                c.at(
+                    &["services", k, "login", user],
+                    format!("'{user}' is not a user name: no spaces and no colon"),
+                );
+            }
+            if !valid_env_key(secret) {
+                c.at(
+                    &["services", k, "login", user],
+                    "login takes the name of a secret, like WEB_PASSWORD; set its value with berth secrets",
+                );
+            }
+        }
+        if !s.headers.is_empty() && !served {
+            c.at(
+                &["services", k, "headers"],
+                "headers need a port and expose: local or lan",
+            );
+        }
+        for (name, value) in &s.headers {
+            if !valid_header(name, value) {
+                c.at(
+                    &["services", k, "headers", name],
+                    format!("berth cannot set the header '{name}' to this value"),
+                );
+            }
+        }
+        for (d, field) in s
+            .domains
+            .iter()
+            .map(|d| (d, "domains"))
+            .chain(s.redirects.iter().map(|d| (d, "redirects")))
+        {
             if !valid_domain(d) {
                 c.at(
-                    &["services", k, "domains"],
+                    &["services", k, field],
                     format!("'{d}' is not a host name like notes.example.com"),
                 );
             } else if d.ends_with(".localhost") {
                 c.at(
-                    &["services", k, "domains"],
+                    &["services", k, field],
                     format!("'{d}': berth gives out the .localhost names itself"),
                 );
             } else if let Some(other) = domains.insert(d, k) {
                 c.at(
-                    &["services", k, "domains"],
+                    &["services", k, field],
                     format!("domain {d} is already used by '{other}'"),
                 );
             }
@@ -686,6 +831,60 @@ services:
 
     fn problems(text: &str) -> Vec<Problem> {
         parse(text).unwrap_err()
+    }
+
+    #[test]
+    fn routing_fields_are_checked() {
+        let file = |web: &str, api: &str| {
+            format!(
+                "schema: 1\nname: n\nservices:\n  web:\n    image: a\n    port: 80\n{web}  api:\n    image: a\n    port: 81\n{api}"
+            )
+        };
+        parse(&file(
+            "    domains: [a.example.com]\n    redirects: [www.a.example.com]\n    login: { ada: PW }\n    headers: { X-Frame-Options: DENY }\n",
+            "    path: /api/v1\n    strip_path: true\n",
+        ))
+        .unwrap();
+        for (web, api, message) in [
+            ("    redirects: [w.a.example.com]\n", "", "first of domains"),
+            (
+                "    domains: [a.b.c]\n    redirects: [a.b.c]\n",
+                "",
+                "already used",
+            ),
+            ("", "    path: /api/\n", "is not a path like /api"),
+            ("", "    path: /a/../b\n", "is not a path like /api"),
+            ("", "    path: /\n", "is not a path like /api"),
+            ("", "    strip_path: true\n", "needs a path"),
+            (
+                "",
+                "    expose: internal\n    path: /api\n",
+                "path needs a port",
+            ),
+            (
+                "    path: /api\n",
+                "    path: /api\n",
+                "already used by 'api'",
+            ),
+            (
+                "    path: /web\n",
+                "    path: /api\n",
+                "needs a main service",
+            ),
+            ("    login: { ada: my-pass }\n", "", "name of a secret"),
+            ("    login: { 'a:b': PW }\n", "", "is not a user name"),
+            (
+                "    headers: { Content-Length: '1' }\n",
+                "",
+                "cannot set the header",
+            ),
+        ] {
+            let p = problems(&file(web, api));
+            assert!(
+                p.iter().any(|p| p.message.contains(message) && p.line > 0),
+                "{message}: {p:?}"
+            );
+        }
     }
 
     #[test]

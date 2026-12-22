@@ -35,6 +35,11 @@ export type App = {
   cpus?: number;
   built: boolean;
   fixed_port: boolean;
+  redirects?: string[];
+  path?: string;
+  strip_path?: boolean;
+  login?: Record<string, string>;
+  headers?: Record<string, string>;
 };
 
 export type Release = {
@@ -76,6 +81,7 @@ export type Domain = {
   domain: string;
   app: string;
   project: string | null;
+  redirects_to: string | null;
   addresses: string[];
   https: "off" | "waiting" | "issuing" | "valid" | "failed";
   expires_at: number | null;

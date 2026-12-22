@@ -11,6 +11,7 @@ rust-version.workspace = true
 argon2 = { version = "0.5", features = ["std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 axum = "0.8"
+base64 = "0.22"
 berth-runtime = { path = "../runtime" }
 berth-spec = { path = "../spec" }
 chacha20poly1305 = "0.10"

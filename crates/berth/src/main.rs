@@ -596,6 +596,7 @@ fn lan(client: &Client, args: &[String]) -> Out {
 struct Domain {
     domain: String,
     app: String,
+    redirects_to: Option<String>,
     addresses: Vec<String>,
     https: String,
     expires_at: Option<i64>,
@@ -628,12 +629,16 @@ fn domains(client: &Client, args: &[String]) -> Out {
             Some(t) => format!("{}, {}d left", d.https, (t - account::now()) / 86400),
             None => d.https,
         };
+        let app = match &d.redirects_to {
+            Some(to) => format!("→ {to}"),
+            None => d.app,
+        };
         let addresses = if d.addresses.is_empty() {
             "nothing".to_owned()
         } else {
             d.addresses.join(", ")
         };
-        println!("{:<32} {:<20} {:<16} {addresses}", d.domain, d.app, https);
+        println!("{:<32} {:<20} {:<16} {addresses}", d.domain, app, https);
         if let Some(e) = d.error {
             println!("  {e}");
         }

@@ -11,13 +11,16 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode, Uri, Version};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use berth_spec::Expose;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use berth_spec::{Expose, main_service};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tower::ServiceExt;
 
 use crate::certs::Certs;
+use crate::crypto::sha256;
 use crate::lan::{Names, reach_of};
 use crate::store::{App, Desired};
 
@@ -25,6 +28,7 @@ pub const DASHBOARD_HOST: &str = "berth.localhost";
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+const X_FORWARDED_PREFIX: HeaderName = HeaderName::from_static("x-forwarded-prefix");
 const ACME_PATH: &str = "/.well-known/acme-challenge/";
 const HOP_BY_HOP: [HeaderName; 7] = [
     header::CONNECTION,
@@ -52,18 +56,57 @@ pub struct Route {
     pub running: bool,
     /// `.localhost` names answer only to this machine, whatever the proxy listens on.
     pub reach: Reach,
+    /// Visitors are sent to this host instead.
+    pub to: Option<String>,
+}
+
+/// Whose requests an app answers, and what the proxy adds.
+#[derive(Debug, Default)]
+struct Rules {
+    login: Option<Login>,
+    headers: HeaderMap,
+    /// Services that serve a path under this app's names, longest path first.
+    below: Vec<Below>,
+}
+
+#[derive(Debug)]
+struct Below {
+    path: String,
+    strip: bool,
+    app: String,
+    port: u16,
+    running: bool,
+}
+
+/// Hashes of `user:password`. Empty when no password is set, so nobody gets in.
+#[derive(Debug)]
+struct Login(Vec<String>);
+
+impl Login {
+    fn accepts(&self, given: &str) -> bool {
+        let given = sha256(given);
+        self.0.contains(&given)
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Routes {
     by_host: HashMap<String, Route>,
     by_app: HashMap<String, Vec<String>>,
+    rules: HashMap<String, Rules>,
+    /// App with a `path` → main service and path.
+    under: HashMap<String, (String, String)>,
     /// The dashboard's name in the local network.
     lan_dashboard: Option<String>,
 }
 
 impl Routes {
-    pub fn build(apps: &[App], lan: Option<Names>) -> Routes {
+    /// `password` reads the value of a secret that belongs to the app.
+    pub fn build(
+        apps: &[App],
+        lan: Option<Names>,
+        password: &dyn Fn(&App, &str) -> Option<String>,
+    ) -> Routes {
         let mut routes = Routes {
             lan_dashboard: lan.as_ref().map(|l| l.host.clone()),
             ..Routes::default()
@@ -75,8 +118,37 @@ impl Routes {
             .collect();
         for a in &published {
             for d in &a.extra.domains {
-                routes.add(d.clone(), a, Reach::Public);
+                routes.add(d.clone(), a, Reach::Public, None);
             }
+            if let Some(to) = a.extra.domains.first() {
+                for d in &a.extra.redirects {
+                    routes.add(d.clone(), a, Reach::Public, Some(to));
+                }
+            }
+            let login = &a.extra.login;
+            routes.rules.insert(
+                a.name.clone(),
+                Rules {
+                    login: (!login.is_empty()).then(|| {
+                        let known = |(user, secret): (&String, &String)| {
+                            Some(sha256(&format!("{user}:{}", password(a, secret)?)))
+                        };
+                        Login(login.iter().filter_map(known).collect())
+                    }),
+                    headers: a
+                        .extra
+                        .headers
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            Some((
+                                k.parse::<HeaderName>().ok()?,
+                                v.parse::<HeaderValue>().ok()?,
+                            ))
+                        })
+                        .collect(),
+                    below: Vec::new(),
+                },
+            );
         }
         // An app's own name wins over a project of the same name.
         let mut projects: BTreeMap<&str, Vec<&App>> = BTreeMap::new();
@@ -86,39 +158,58 @@ impl Routes {
             }
         }
         for (project, members) in projects {
+            let services: Vec<&str> = members
+                .iter()
+                .filter(|a| a.extra.path.is_none())
+                .filter_map(|a| a.service.as_deref())
+                .collect();
+            let main = main_service(&services)
+                .and_then(|n| members.iter().find(|a| a.service.as_deref() == Some(n)));
+            let Some(a) = main else { continue };
+            let mut below = Vec::new();
+            for m in &members {
+                let (Some(path), Some(port)) = (&m.extra.path, m.host_port) else {
+                    continue;
+                };
+                routes
+                    .under
+                    .insert(m.name.clone(), (a.name.clone(), path.clone()));
+                below.push(Below {
+                    path: path.clone(),
+                    strip: m.extra.strip_path,
+                    app: m.name.clone(),
+                    port,
+                    running: m.desired == Desired::Running,
+                });
+            }
+            below.sort_by_key(|b| std::cmp::Reverse(b.path.len()));
+            routes.rules.entry(a.name.clone()).or_default().below = below;
             if published.iter().any(|a| a.name == project) {
                 continue;
             }
-            let named = |n: &str| {
-                members
-                    .iter()
-                    .find(|a| a.service.as_deref() == Some(n))
-                    .copied()
-            };
-            let main = match members.as_slice() {
-                [only] => Some(*only),
-                _ => named("web").or_else(|| named("app")),
-            };
-            if let Some(a) = main {
-                routes.add(format!("{project}.localhost"), a, Reach::Here);
-                in_lan.push((project, a));
-            }
+            routes.add(format!("{project}.localhost"), a, Reach::Here, None);
+            in_lan.push((project, a));
         }
         for a in &published {
-            routes.add(format!("{}.localhost", a.name), a, Reach::Here);
+            routes.add(format!("{}.localhost", a.name), a, Reach::Here, None);
             in_lan.push((&a.name, a));
         }
         if let Some(lan) = lan {
             for (name, a) in in_lan {
                 if a.expose == Expose::Lan {
-                    routes.add(lan.of(name), a, Reach::Lan);
+                    routes.add(lan.of(name), a, Reach::Lan, None);
                 }
             }
         }
         routes
     }
 
-    fn add(&mut self, host: String, app: &App, reach: Reach) {
+    #[cfg(test)]
+    pub fn plain(apps: &[App], lan: Option<Names>) -> Routes {
+        Routes::build(apps, lan, &|_, _| None)
+    }
+
+    fn add(&mut self, host: String, app: &App, reach: Reach, to: Option<&String>) {
         let Some(port) = app.host_port else { return };
         if host == DASHBOARD_HOST
             || self.lan_dashboard.as_ref() == Some(&host)
@@ -126,10 +217,12 @@ impl Routes {
         {
             return;
         }
-        self.by_app
-            .entry(app.name.clone())
-            .or_default()
-            .push(host.clone());
+        if to.is_none() {
+            self.by_app
+                .entry(app.name.clone())
+                .or_default()
+                .push(host.clone());
+        }
         self.by_host.insert(
             host,
             Route {
@@ -138,6 +231,7 @@ impl Routes {
                 port,
                 running: app.desired == Desired::Running,
                 reach,
+                to: to.cloned(),
             },
         );
     }
@@ -161,7 +255,38 @@ impl Routes {
             .collect()
     }
 
-    /// The names from `domains` in berth.yml, in no particular order.
+    /// The app that answers `path` on this route.
+    fn serving(&self, route: &Route, path: &str) -> Serving<'_> {
+        let own = self.rules.get(&route.app);
+        let below = own.and_then(|r| {
+            r.below.iter().find(|b| {
+                path.strip_prefix(b.path.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        });
+        let rules = match below {
+            Some(b) => self.rules.get(&b.app),
+            None => own,
+        };
+        Serving {
+            app: below.map_or(route.app.clone(), |b| b.app.clone()),
+            port: below.map_or(route.port, |b| b.port),
+            running: below.map_or(route.running, |b| b.running),
+            strip: below.filter(|b| b.strip).map(|b| b.path.as_str()),
+            // A path is protected like the site it belongs to, unless it has its own login.
+            login: rules
+                .and_then(|r| r.login.as_ref())
+                .or_else(|| own.and_then(|r| r.login.as_ref())),
+            headers: rules.map(|r| &r.headers),
+        }
+    }
+
+    /// The main service and the path an app with `path` sits under.
+    pub fn under(&self, app: &str) -> Option<(&str, &str)> {
+        self.under.get(app).map(|(a, p)| (a.as_str(), p.as_str()))
+    }
+
+    /// The names from `domains` and `redirects` in berth.yml, in no particular order.
     pub fn domains(&self) -> impl Iterator<Item = (&str, &Route)> {
         self.by_host
             .iter()
@@ -172,6 +297,25 @@ impl Routes {
     pub fn hosts(&self, app: &str) -> &[String] {
         self.by_app.get(app).map_or(&[], Vec::as_slice)
     }
+}
+
+struct Serving<'a> {
+    app: String,
+    port: u16,
+    running: bool,
+    strip: Option<&'a str>,
+    login: Option<&'a Login>,
+    headers: Option<&'a HeaderMap>,
+}
+
+/// `user:password` of a Basic Authorization header.
+fn basic(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, data) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    String::from_utf8(BASE64.decode(data.trim()).ok()?).ok()
 }
 
 pub fn url(host: &str, port: u16) -> String {
@@ -265,6 +409,18 @@ async fn handle(
     let Some(route) = routes.find(&host, from) else {
         return page(StatusCode::NOT_FOUND, "No app answers to this name.");
     };
+    let https = |headers: &HeaderMap| {
+        edge.secure || headers.get(X_FORWARDED_PROTO).is_some_and(|v| v == "https")
+    };
+    if let Some(to) = &route.to {
+        let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+        let base = match edge.certs.https_port(to) {
+            Some(port) if !proxied => https_url(to, port),
+            _ if https(req.headers()) => https_url(to, 443),
+            _ => url(to, port_of(&req).unwrap_or(80)),
+        };
+        return Redirect::permanent(&format!("{base}{path}")).into_response();
+    }
     if !edge.secure
         && route.reach == Reach::Public
         && !proxied
@@ -274,22 +430,52 @@ async fn handle(
         let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
         return Redirect::permanent(&format!("{}{path}", https_url(&host, port))).into_response();
     }
-    if !route.running {
+    let site = routes.serving(route, req.uri().path());
+    let mut req = req;
+    if let Some(login) = site.login {
+        let given = basic(req.headers());
+        if !given.as_ref().is_some_and(|g| login.accepts(g)) {
+            if given.is_some() {
+                // Slows down guessing.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let mut res = page(StatusCode::UNAUTHORIZED, "This site asks for a login.");
+            res.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"berth\", charset=\"UTF-8\""),
+            );
+            return res;
+        }
+        // The password is for the proxy, the app does not need to see it.
+        req.headers_mut().remove(header::AUTHORIZATION);
+    }
+    if !site.running {
         return page(
             StatusCode::SERVICE_UNAVAILABLE,
-            &format!("{} is stopped.", route.app),
+            &format!("{} is stopped.", site.app),
         );
     }
-    match forward(&edge, req, route.port, peer, &host).await {
-        Ok(res) => res,
+    match forward(&edge, req, site.port, peer, &host, site.strip).await {
+        Ok(mut res) => {
+            for (name, value) in site.headers.into_iter().flatten() {
+                res.headers_mut().insert(name, value.clone());
+            }
+            res
+        }
         Err(e) => {
-            eprintln!("berthd: proxy to {}: {e}", route.app);
+            eprintln!("berthd: proxy to {}: {e}", site.app);
             page(
                 StatusCode::BAD_GATEWAY,
-                &format!("{} does not answer.", route.app),
+                &format!("{} does not answer.", site.app),
             )
         }
     }
+}
+
+/// The port the visitor used, from the Host header.
+fn port_of(req: &Request) -> Option<u16> {
+    let host = req.headers().get(header::HOST)?.to_str().ok()?;
+    host.rsplit_once(':')?.1.parse().ok()
 }
 
 /// A TLS proxy on this machine connects from loopback on behalf of anyone.
@@ -372,6 +558,7 @@ async fn forward(
     port: u16,
     peer: IpAddr,
     host: &str,
+    strip: Option<&str>,
 ) -> Result<Response, BoxError> {
     if req.method() == Method::CONNECT {
         return Ok(page(
@@ -384,16 +571,24 @@ async fn forward(
 
     let (parts, body) = req.into_parts();
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let rest = strip.and_then(|p| path.strip_prefix(p)).unwrap_or(path);
+    let slash = if rest.starts_with('/') { "" } else { "/" };
     let mut out = Request::new(body);
     *out.method_mut() = parts.method;
     *out.version_mut() = Version::HTTP_11;
-    *out.uri_mut() = format!("http://127.0.0.1:{port}{path}").parse::<Uri>()?;
+    *out.uri_mut() = format!("http://127.0.0.1:{port}{slash}{rest}").parse::<Uri>()?;
     *out.headers_mut() = parts.headers;
     strip_hop_by_hop(out.headers_mut());
     set_forwarded(out.headers_mut(), peer, host, edge.secure);
     if !out.headers().contains_key(header::HOST) {
         out.headers_mut()
             .insert(header::HOST, HeaderValue::from_str(host)?);
+    }
+    if let Some(p) = strip {
+        out.headers_mut()
+            .insert(X_FORWARDED_PREFIX, HeaderValue::from_str(p)?);
+    } else if !peer.is_loopback() {
+        out.headers_mut().remove(X_FORWARDED_PREFIX);
     }
     if let Some(p) = upgrade {
         set_upgrade(out.headers_mut(), p);
@@ -455,7 +650,7 @@ mod tests {
     }
 
     async fn edge(apps: Vec<App>) -> u16 {
-        let routes = Arc::new(Routes::build(&apps, None));
+        let routes = Arc::new(Routes::plain(&apps, None));
         let dashboard = Router::new().route("/", get(|| async { "dashboard" }));
         serve(router(move || routes.clone(), dashboard, no_certs(), false)).await
     }
@@ -484,7 +679,7 @@ mod tests {
     fn names_of_apps_and_projects() {
         let mut shop = app("shop-web", Some("shop"), 1);
         shop.extra.domains = vec!["shop.example.com".into()];
-        let r = Routes::build(
+        let r = Routes::plain(
             &[
                 shop,
                 app("shop-admin", Some("shop"), 2),
@@ -519,7 +714,7 @@ mod tests {
 
     #[test]
     fn an_app_keeps_its_name_against_a_project() {
-        let r = Routes::build(
+        let r = Routes::plain(
             &[app("shop-web", Some("shop"), 1), app("shop", None, 2)],
             None,
         );
@@ -619,7 +814,7 @@ mod tests {
         let mut notes = app("notes-web", Some("notes"), 1);
         notes.expose = Expose::Lan;
         let lan = crate::lan::tests::names("berth");
-        let r = Routes::build(&[notes.clone(), app("secret", None, 2)], Some(lan));
+        let r = Routes::plain(&[notes.clone(), app("secret", None, 2)], Some(lan));
         for host in ["notes-berth.local", "notes-web-berth.local"] {
             assert_eq!(r.find(host, Reach::Lan).unwrap().port, 1);
             assert!(r.find(host, Reach::Here).is_some());
@@ -633,7 +828,7 @@ mod tests {
         assert_eq!(r.lan_hosts().len(), 3);
         assert_eq!(r.domains().count(), 0);
 
-        let off = Routes::build(&[notes], None);
+        let off = Routes::plain(&[notes], None);
         assert!(off.find("notes-berth.local", Reach::Here).is_none());
         assert!(!off.is_dashboard("berth.local", Reach::Here));
     }
@@ -648,7 +843,7 @@ mod tests {
         let upstream = serve(Router::new().fallback(any(proto))).await;
         let mut web = app("web", None, upstream);
         web.extra.domains = vec!["web.example.com".into()];
-        let routes = Arc::new(Routes::build(&[web], None));
+        let routes = Arc::new(Routes::plain(&[web], None));
         let certs = no_certs();
         let pem = crate::certs::tests::self_signed(&certs, "web.example.com", 30);
         let of = |secure| {
@@ -744,5 +939,104 @@ mod tests {
         let mut buf = [0; 4];
         s.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"gnip");
+    }
+
+    async fn echo() -> u16 {
+        let echo = |req: Request| async move {
+            let h = |n: &str| {
+                req.headers()
+                    .get(n)
+                    .map_or("-".into(), |v| format!("{v:?}"))
+            };
+            (
+                [("x-powered-by", "app")],
+                format!(
+                    "uri={} prefix={} auth={}",
+                    req.uri(),
+                    h("x-forwarded-prefix"),
+                    h("authorization")
+                ),
+            )
+        };
+        serve(Router::new().fallback(any(echo))).await
+    }
+
+    #[tokio::test]
+    async fn paths_login_redirects_and_headers() {
+        let mut web = app("shop-web", Some("shop"), echo().await);
+        web.extra.domains = vec!["shop.example.com".into()];
+        web.extra.redirects = vec!["www.shop.example.com".into()];
+        web.extra.login = BTreeMap::from([("ada".into(), "PW".into())]);
+        web.extra.headers = BTreeMap::from([("X-Powered-By".into(), "berth".into())]);
+        let mut api = app("shop-api", Some("shop"), echo().await);
+        api.extra.path = Some("/api".into());
+        api.extra.strip_path = true;
+        let mut docs = app("shop-docs", Some("shop"), echo().await);
+        docs.extra.path = Some("/api/docs".into());
+        docs.extra.login = BTreeMap::from([("bob".into(), "UNSET".into())]);
+        let apps = [web, api, docs];
+        let routes = Arc::new(Routes::build(&apps, None, &|_, name| {
+            (name == "PW").then(|| "se:cret".into())
+        }));
+        assert_eq!(routes.under("shop-api"), Some(("shop-web", "/api")));
+        assert_eq!(
+            routes.hosts("shop-web"),
+            ["shop.example.com", "shop.localhost", "shop-web.localhost"]
+        );
+        assert_eq!(
+            routes.domains().count(),
+            2,
+            "redirects need a certificate too"
+        );
+        let r = routes.clone();
+        let port = serve(router(move || r.clone(), Router::new(), no_certs(), false)).await;
+        let get = async |path: &str, user: &str| {
+            let auth = match user {
+                "" => String::new(),
+                u => format!("Authorization: Basic {}\r\n", BASE64.encode(u)),
+            };
+            send(
+                port,
+                &format!("GET {path} HTTP/1.1\r\nHost: shop.example.com\r\nConnection: close\r\n{auth}\r\n"),
+            )
+            .await
+        };
+        for user in ["", "ada:wrong", "ada:", "bob:se:cret"] {
+            for path in ["/", "/api", "/api/x"] {
+                if user.is_empty() || path == "/" {
+                    let res = get(path, user).await;
+                    assert!(res.starts_with("HTTP/1.1 401"), "{user} {path}: {res}");
+                    assert!(res.contains("www-authenticate: Basic"), "{res}");
+                }
+            }
+        }
+        let ada = "ada:se:cret";
+        let res = get("/apis?q=1", ada).await;
+        assert!(res.contains("uri=/apis?q=1 prefix=- auth=-"), "{res}");
+        assert!(res.contains("x-powered-by: berth"), "{res}");
+        let res = get("/api/users?q=1", ada).await;
+        assert!(
+            res.contains("uri=/users?q=1 prefix=\"/api\" auth=-"),
+            "{res}"
+        );
+        assert!(res.contains("x-powered-by: app"), "{res}");
+        assert!(get("/api?q=1", ada).await.contains("uri=/?q=1 "));
+        let res = get("/api/docs/a", ada).await;
+        assert!(
+            res.starts_with("HTTP/1.1 401"),
+            "its secret has no value: {res}"
+        );
+
+        for (headers, to) in [
+            ("", "http://shop.example.com:81/a?b=1"),
+            (
+                "X-Forwarded-For: 9.9.9.9\r\nX-Forwarded-Proto: https\r\n",
+                "https://shop.example.com/a?b=1",
+            ),
+        ] {
+            let res = fetch(port, "www.shop.example.com:81", headers).await;
+            assert!(res.starts_with("HTTP/1.1 308"), "{res}");
+            assert!(res.contains(&format!("location: {to}\r\n")), "{res}");
+        }
     }
 }

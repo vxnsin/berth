@@ -31,6 +31,8 @@ if [ -n "${CI:-}" ]; then
 fi
 
 cleanup() {
+  docker rm -f berth-routing-web berth-routing-api >/dev/null 2>&1 || true
+  docker network rm berth-routing >/dev/null 2>&1 || true
   docker rm -f berth-roll berth-roll_next >/dev/null 2>&1 || true
   docker rm -f berth-lantest-web berth-lantest-hidden >/dev/null 2>&1 || true
   docker network rm berth-lantest >/dev/null 2>&1 || true
@@ -285,6 +287,44 @@ YML
   "$berth" domains retry missing.e2e.test
   "$berth" down secure
 fi
+
+say "paths, login, redirects and headers"
+mkdir -p "$BERTH_DATA/routing"
+cat >"$BERTH_DATA/routing/berth.yml" <<YML
+schema: 1
+name: routing
+services:
+  web:
+    image: traefik/whoami
+    port: 80
+    env: { WHOAMI_NAME: front }
+    domains: [routing.e2e.test]
+    redirects: [www.routing.e2e.test]
+    login: { ada: ADA_PASSWORD }
+    headers: { X-Frame-Options: DENY }
+  api:
+    image: traefik/whoami
+    port: 80
+    env: { WHOAMI_NAME: back }
+    path: /api
+    strip_path: true
+YML
+if "$berth" up "$BERTH_DATA/routing"; then fail "up worked without the login's secret"; fi
+echo -n "e2e-pass" | "$berth" secrets set routing ADA_PASSWORD
+"$berth" up "$BERTH_DATA/routing"
+front=routing.e2e.test
+[ "$(code_of $front)" = 401 ] || fail "the login is not asked for"
+as() { curl -s -i --max-time 5 -u "$1" -H "Host: $front" "http://$edge$2"; }
+as ada:wrong / | grep -q "Name: " && fail "a wrong password got in"
+page=$(as ada:e2e-pass /)
+grep -q "Name: front" <<<"$page" || fail "the right password did not get in"
+grep -qi "^x-frame-options: DENY" <<<"$page" || fail "the header is missing"
+if grep -qi "^Authorization:" <<<"$page"; then fail "the app sees the password"; fi
+page=$(as ada:e2e-pass /api/users)
+grep -q "Name: back" <<<"$page" || fail "/api does not reach the api"
+grep -q "^GET /users " <<<"$page" || fail "/api was not removed"
+[ "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: www.$front:18100" "http://$edge/a?b=1")" = "308 http://$front:18100/a?b=1" ] || fail "www is not redirected"
+"$berth" down routing
 
 say "the local network reaches berth.local and lan apps, nothing else"
 mkdir -p "$BERTH_DATA/lan"

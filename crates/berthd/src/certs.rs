@@ -206,6 +206,7 @@ pub struct DomainView {
     pub domain: String,
     pub app: String,
     pub project: Option<String>,
+    pub redirects_to: Option<String>,
     /// What the name resolves to, seen from this machine.
     pub addresses: Vec<String>,
     pub https: HttpsState,
@@ -377,6 +378,7 @@ impl Certs {
                     domain: domain.to_owned(),
                     app: route.app.clone(),
                     project: route.project.clone(),
+                    redirects_to: route.to.clone(),
                     addresses: Vec::new(),
                     https,
                     expires_at: (on && row.valid(t)).then_some(row.not_after),
@@ -797,7 +799,7 @@ pub mod tests {
             ..Default::default()
         };
         app.extra.domains = vec!["localhost.test".into(), "new.test".into()];
-        let views = certs.domains(&Routes::build(&[app], None)).await.unwrap();
+        let views = certs.domains(&Routes::plain(&[app], None)).await.unwrap();
         assert_eq!(views[0].https, HttpsState::Valid);
         assert_eq!(views[0].error.as_deref(), Some("no luck"));
         assert_eq!(views[1].https, HttpsState::Waiting);

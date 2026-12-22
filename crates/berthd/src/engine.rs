@@ -424,7 +424,13 @@ impl<R: Runtime> Engine<R> {
         }
         match self.store.list() {
             Ok(apps) => {
-                let r = Arc::new(Routes::build(&apps, self.lan.get().and_then(|l| l.names())));
+                let password = |app: &App, name: &str| {
+                    let all = self.store.secret_values(scope(app)).ok()?;
+                    let (_, sealed) = all.into_iter().find(|(k, _)| k == name)?;
+                    self.vault.unseal(&sealed)
+                };
+                let lan = self.lan.get().and_then(|l| l.names());
+                let r = Arc::new(Routes::build(&apps, lan, &password));
                 *cached = Some(r.clone());
                 r
             }
@@ -439,14 +445,17 @@ impl<R: Runtime> Engine<R> {
         let Some(port) = self.edge_port() else {
             return Vec::new();
         };
-        self.routes()
-            .hosts(app)
-            .iter()
-            .map(|h| match self.certs.get().and_then(|c| c.https_port(h)) {
-                Some(https) => crate::edge::https_url(h, https),
-                None => crate::edge::url(h, port),
-            })
-            .collect()
+        let routes = self.routes();
+        let url = |h: &String| match self.certs.get().and_then(|c| c.https_port(h)) {
+            Some(https) => crate::edge::https_url(h, https),
+            None => crate::edge::url(h, port),
+        };
+        let mut urls = Vec::new();
+        if let Some((main, path)) = routes.under(app) {
+            urls.extend(routes.hosts(main).iter().map(|h| url(h) + path));
+        }
+        urls.extend(routes.hosts(app).iter().map(url));
+        urls
     }
 
     #[cfg(test)]
@@ -832,7 +841,7 @@ impl<R: Runtime> Engine<R> {
         next.updated_at = now();
         next.desired = Desired::Running;
         next.extra.pin = target.image_id.clone().filter(|_| !next.extra.built);
-        for d in &next.extra.domains {
+        for d in next.extra.claims() {
             if let Some(o) = self.domain_owner(d, name)? {
                 return Err(EngineError::Conflict(format!(
                     "domain {d} of release {} is used by '{o}' now",
@@ -866,7 +875,7 @@ impl<R: Runtime> Engine<R> {
             .store
             .list()?
             .into_iter()
-            .find(|a| a.name != except && a.extra.domains.iter().any(|d| d == domain))
+            .find(|a| a.name != except && a.extra.claims().any(|d| d == domain))
             .map(|a| a.name))
     }
 
@@ -886,13 +895,13 @@ impl<R: Runtime> Engine<R> {
         back.desired = current.desired;
         back.created_at = current.created_at;
         back.updated_at = now();
-        let mut domains = Vec::new();
-        for d in std::mem::take(&mut back.extra.domains) {
-            if self.domain_owner(&d, &back.name)?.is_none() {
-                domains.push(d);
+        for list in [&mut back.extra.domains, &mut back.extra.redirects] {
+            for d in std::mem::take(list) {
+                if self.domain_owner(&d, &back.name)?.is_none() {
+                    list.push(d);
+                }
             }
         }
-        back.extra.domains = domains;
         self.store.upsert(&back)?;
         self.emit(Event::Apps);
         Ok(())
@@ -1035,7 +1044,7 @@ impl<R: Runtime> Engine<R> {
         let missing: BTreeSet<&str> = file
             .services
             .values()
-            .flat_map(|s| &s.secrets)
+            .flat_map(|s| s.secrets.iter().chain(s.login.values()))
             .filter(|k| !revs.contains_key(*k))
             .map(String::as_str)
             .collect();
@@ -1059,8 +1068,8 @@ impl<R: Runtime> Engine<R> {
         let mut images = BTreeMap::new();
         for (svc, s) in &file.services {
             let app = app_name(name, svc);
-            for d in &s.domains {
-                if let Some(o) = others.iter().find(|o| o.extra.domains.contains(d)) {
+            for d in s.domains.iter().chain(&s.redirects) {
+                if let Some(o) = others.iter().find(|o| o.extra.claims().any(|c| c == d)) {
                     return Err(EngineError::Conflict(format!(
                         "domain {d} is already used by '{}'",
                         o.name
@@ -1149,6 +1158,11 @@ impl<R: Runtime> Engine<R> {
                     cpus: s.cpus(),
                     built,
                     domains: s.domains.clone(),
+                    redirects: s.redirects.clone(),
+                    path: s.path.clone(),
+                    strip_path: s.strip_path,
+                    login: s.login.clone(),
+                    headers: s.headers.clone(),
                     fixed_port: s.host_port.is_some(),
                     pin: None,
                 },
@@ -2494,6 +2508,44 @@ services:
         }
         assert_eq!(e.runtime.pulls.lock().unwrap().len(), 2);
         assert_eq!(e.runtime.snapshot()[0].0.state, ContainerState::Running);
+    }
+
+    #[tokio::test]
+    async fn routing_changes_keep_the_container() {
+        let e = engine();
+        e.set_edge_port(7080);
+        let up = |web: &str| {
+            e.apply_project(
+                "duo",
+                ProjectInput {
+                    file: format!(
+                        "schema: 1\nname: duo\nservices:\n  web:\n    image: a\n    port: 80\n{web}  api:\n    image: b\n    port: 80\n    path: /api\n"
+                    ),
+                    builds: BTreeMap::new(),
+                },
+                "t",
+            )
+        };
+        wait_all(&e, &up("").unwrap().1).await;
+        let login =
+            "    domains: [d.example.com]\n    login: { ada: PW }\n    headers: { X-A: b }\n";
+        let Err(EngineError::BadRequest(m)) = up(login) else {
+            panic!("a login without a password was deployed");
+        };
+        assert!(m.contains("berth secrets set duo PW"), "{m}");
+        e.set_secret("duo", "PW", "x", "t").unwrap();
+        wait_all(&e, &up(login).unwrap().1).await;
+        e.set_secret("duo", "PW", "y", "t").unwrap();
+        e.reconcile_all().await.unwrap();
+        assert_eq!(
+            e.runtime.log.lock().unwrap().len(),
+            2,
+            "two starts, no more"
+        );
+        assert_eq!(
+            e.app_view("duo-api").await.unwrap().urls[0],
+            "http://d.example.com:7080/api"
+        );
     }
 
     #[tokio::test]

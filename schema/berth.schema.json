@@ -104,6 +104,37 @@
             "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
           }
         },
+        "redirects": {
+          "description": "Host names that send visitors to the first of domains, like www.example.com. The path is kept.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+          }
+        },
+        "path": {
+          "description": "Serves this path, like /api, under every name of the project's main service. The service's own names stay.",
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^(/[A-Za-z0-9._~-]+)+$"
+        },
+        "strip_path": {
+          "description": "Removes path from the request before the service sees it: /api/users arrives as /users.",
+          "type": "boolean",
+          "default": false
+        },
+        "login": {
+          "description": "Asks visitors for a user name and password. Maps each user name to the secret that holds the password.",
+          "type": "object",
+          "additionalProperties": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }
+        },
+        "headers": {
+          "description": "Response headers the proxy sets, replacing the service's own.",
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
         "env": {
           "description": "Environment variables.",
           "type": "object",

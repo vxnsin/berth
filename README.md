@@ -129,7 +129,7 @@ notes is up
   http://notes-web.localhost:7080
 ```
 
-The services share a network, so `web` reaches the database at `db:5432`. `expose: internal` keeps a service off the host entirely. Secrets are stored encrypted in berthd and never appear in berth.yml or in the API. `berth up` builds and deploys the services in `depends_on` order, removes services that left the file and leaves unchanged ones alone. `berth down notes` removes the project and keeps its volumes unless you add `--volumes`.
+The services share a network, so `web` reaches the database at `db:5432`. `expose: internal` keeps a service off the host entirely. A service can also sit under a path of another one, like `/api`, ask for a login or set response headers. Secrets are stored encrypted in berthd and never appear in berth.yml or in the API. `berth up` builds and deploys the services in `depends_on` order, removes services that left the file and leaves unchanged ones alone. `berth down notes` removes the project and keeps its volumes unless you add `--volumes`.
 
 A folder with a compose.yml or werft.yml needs no berth.yml: `berth up` translates the file and lists what it had to leave out. `berth new` writes that translation to a berth.yml you can edit, or starts one from a Dockerfile. `berth export` turns any project or app back into a berth.yml.
 

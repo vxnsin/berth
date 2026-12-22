@@ -25,7 +25,9 @@ function Domains({ app, canRetry }: { app: string; canRetry: boolean }) {
           <div key={d.domain}>
             <dt>domain</dt>
             <dd>
-              <div className="wrap">{d.domain}</div>
+              <div className="wrap">
+                {d.domain} {d.redirects_to && <span className="d">→ {d.redirects_to}</span>}
+              </div>
               <div>
                 {d.https === "valid" ? (
                   <>
@@ -323,6 +325,39 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
                     <dd className="m">
                       {a.service}
                       {a.port ? `:${a.port}` : ""} <span className="d">from other services of {a.project}</span>
+                    </dd>
+                  </div>
+                )}
+                {a.path && (
+                  <div>
+                    <dt>path</dt>
+                    <dd className="m">
+                      {a.path} <span className="d">{a.strip_path ? "removed before the app sees it" : "passed on to the app"}</span>
+                    </dd>
+                  </div>
+                )}
+                {a.login && (
+                  <div>
+                    <dt>login</dt>
+                    <dd>
+                      {Object.entries(a.login).map(([user, secret]) => (
+                        <div key={user} className="m">
+                          {user} <span className="d">password in secret {secret}</span>
+                        </div>
+                      ))}
+                    </dd>
+                  </div>
+                )}
+                {a.headers && (
+                  <div>
+                    <dt>headers</dt>
+                    <dd>
+                      {Object.entries(a.headers).map(([k, v]) => (
+                        <div key={k} className="m wrap">
+                          <span className="p">{k}</span>
+                          <span className="d">:</span> {v}
+                        </div>
+                      ))}
                     </dd>
                   </div>
                 )}

@@ -99,7 +99,7 @@ export function ProjectDetail({ name }: { name: string }) {
   const [volumes, setVolumes] = useState(false);
   const a = useAction();
   const p = project.data;
-  const wanted = [...new Set((p?.apps ?? []).flatMap((x) => x.secrets))].sort();
+  const wanted = [...new Set((p?.apps ?? []).flatMap((x) => [...x.secrets, ...Object.values(x.login ?? {})]))].sort();
 
   const down = () =>
     a.run(async () => {

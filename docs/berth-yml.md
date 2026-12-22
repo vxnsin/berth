@@ -49,6 +49,10 @@ Every service has either `image` or `build`.
 | `expose` | `local` (default) publishes `port` on `127.0.0.1`. `lan` does the same and gives the service a name in the local network, see below. `internal` publishes nothing; other services of the project still reach it |
 | `host_port` | port on `127.0.0.1` for a `local` service. Without it berth picks a free one from 20000 up, which can change with a deploy. A fixed port means a short break on every deploy, since the old container has to leave it first |
 | `domains` | host names the proxy forwards to this service, like `[notes.example.com]`, see below. Needs `port` and `expose: local` or `lan` |
+| `redirects` | host names that send visitors to the first of `domains`, like `[www.notes.example.com]` |
+| `path` | serves a path like `/api` under the names of the project's main service, see below. `strip_path: true` removes it before the service sees the request |
+| `login` | asks for user name and password: a map from user name to the secret that holds the password, see below |
+| `headers` | response headers the proxy sets, replacing the service's own |
 | `env` | environment variables. Numbers and `true`/`false` need no quotes |
 | `secrets` | names of variables whose values are stored encrypted in berthd, see below |
 | `volumes` | named volumes and the absolute path each is mounted at |
@@ -62,23 +66,49 @@ All services of a project share a network named `berth-<project>`. On it each se
 
 ## Names and domains
 
-berthd has a proxy that serves every published service by name. On the machine berthd runs on, a service answers at `http://<project>-<service>.localhost`. The project's main service also answers at `http://<project>.localhost`: the only published service, or the one called `web` or `app`. Browsers resolve `*.localhost` to the machine itself, so nothing needs to be set up.
+berthd has a proxy that serves every published service by name. On the machine berthd runs on, a service answers at `http://<project>-<service>.localhost`. The project's main service also answers at `http://<project>.localhost`: the only published service without a `path`, or the one called `web` or `app`. Browsers resolve `*.localhost` to the machine itself, so nothing needs to be set up.
 
 ```yaml
 services:
   web:
     build: .
     port: 8080
-    domains: [notes.example.com, www.notes.example.com]
+    domains: [notes.example.com]
+    redirects: [www.notes.example.com]
 ```
 
 With `expose: lan` other devices in your network reach the service at `http://<project>-<service>-berth.local`, and the main service at `http://<project>-berth.local`. This starts once `berth lan on` has opened the harbor to the network. `berth` in these names is the harbor's name and changes with it. Switching between `local` and `lan` does not restart the container.
 
-`domains` adds names of your own. Point their DNS records at the machine and let the proxy listen on a public address (`berthd --edge 0.0.0.0:80`). A domain belongs to one service on the whole harbor. Changing `domains` does not restart the container.
+`domains` adds names of your own. Point their DNS records at the machine and let the proxy listen on a public address (`berthd --edge 0.0.0.0:80`). A domain belongs to one service on the whole harbor. `redirects` need the same DNS records and send visitors on with a permanent redirect that keeps the path.
 
 The proxy passes the original `Host` header on and sets `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`.
 
 With `berthd --acme-email you@example.com` every domain gets its own certificate from Let's Encrypt, and HTTP requests to it are sent to HTTPS. Let's Encrypt checks a domain by calling it on port 80, so its DNS record has to point at this machine and port 80 has to be reachable from the internet. `berth domains` shows what each name resolves to, when its certificate ends and what went wrong if there is none.
+
+## Paths, login and headers
+
+```yaml
+services:
+  web:
+    build: .
+    port: 8080
+    domains: [notes.example.com]
+    login:
+      alice: ALICE_PASSWORD
+    headers:
+      X-Frame-Options: DENY
+  api:
+    build: ./api
+    port: 3000
+    path: /api
+    strip_path: true
+```
+
+`path` puts a service under every name of the main service. Here `notes.example.com/api/users` goes to `api` as `/users`, and everything else goes to `web`. Without `strip_path` the service gets the full path. With it, `X-Forwarded-Prefix` carries the removed part. `/api` covers `/api` and everything below it, but not `/apis`; the longest matching path wins. Such a service is as public as the main one, even with `expose: local`.
+
+`login` makes the browser ask for a user name and password before the service sees a request. The passwords are secrets of the project, set with `berth secrets set notes ALICE_PASSWORD`, and a new value counts at once. The login covers every name of the service, and the paths of other services under it unless they have a `login` of their own. Those services' own names stay open. The service does not get the `Authorization` header. Browsers send the password with every request, so use it over HTTPS outside your own network.
+
+`domains`, `redirects`, `path`, `login` and `headers` change without restarting the container.
 
 ## Volumes
 

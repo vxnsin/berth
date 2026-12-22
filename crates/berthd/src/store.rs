@@ -69,12 +69,30 @@ pub struct Extra {
     pub built: bool,
     #[serde(default)]
     pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strip_path: bool,
+    /// User name → secret that holds the password.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub login: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     /// The host port was asked for, so a deploy must not move the app to another one.
     #[serde(default)]
     pub fixed_port: bool,
     /// Image id that runs instead of whatever `image` points at now; set by a rollback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
+}
+
+impl Extra {
+    /// Every host name of its own the app claims.
+    pub fn claims(&self) -> impl Iterator<Item = &String> {
+        self.domains.iter().chain(&self.redirects)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
