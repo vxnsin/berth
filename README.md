@@ -132,7 +132,7 @@ $ berth lan on
 
 berthd announces the name over mDNS itself, so there is nothing to install. `--name hafen` turns it into `hafen.local`, and a full name such as `berth.home.arpa` works when your router resolves it, with apps below it like `notes.berth.home.arpa`. If another machine already is `berth.local`, berthd takes `berth-2.local` and says so. A service gets a name in the network, like `notes-berth.local`, once its berth.yml says `expose: lan`.
 
-While the network is open, berthd listens on the machine's private addresses only, never on a public one. VPN tunnels and Docker's own networks are left out. The connection is plain HTTP, so open it only in a network you trust. The first account can still only be created on the machine itself. Windows may ask once whether berthd may accept connections, and some Linux firewalls need the proxy's port and UDP 5353 opened.
+While the network is open, berthd listens on the machine's private addresses only, never on a public one. It skips Docker's own networks and tunnels like WireGuard or Tailscale. A VPN that looks like a normal network card counts as local, so check the addresses `berth lan` prints. The connection is plain HTTP, so open it only in a network you trust. The first account can still only be created on the machine itself. Windows may ask once whether berthd may accept connections, and some Linux firewalls need the proxy's port and UDP 5353 opened.
 
 Services in berth.yml can list their own `domains`, such as `notes.example.com`. To serve them to other machines, start the proxy on a public address. With an email address it also gets certificates from Let's Encrypt:
 
