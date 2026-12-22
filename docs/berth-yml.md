@@ -48,6 +48,7 @@ Every service has either `image` or `build`.
 | `port` | port the container listens on |
 | `expose` | `local` (default) publishes `port` on `127.0.0.1`. `internal` publishes nothing; other services of the project still reach it |
 | `host_port` | port on `127.0.0.1` for a `local` service. Without it berth picks a free one from 20000 up and keeps it |
+| `domains` | host names the proxy forwards to this service, like `[notes.example.com]`, see below. Needs `port` and `expose: local` |
 | `env` | environment variables. Numbers and `true`/`false` need no quotes |
 | `secrets` | names of variables whose values are stored encrypted in berthd, see below |
 | `volumes` | named volumes and the absolute path each is mounted at |
@@ -58,6 +59,22 @@ Every service has either `image` or `build`.
 ## How services find each other
 
 All services of a project share a network named `berth-<project>`. On it each service is reachable by its service name, so `web` above talks to the database at `db:5432`. Apps outside the project are not on that network.
+
+## Names and domains
+
+berthd has a proxy that serves every published service by name. On the machine berthd runs on, a service answers at `http://<project>-<service>.localhost`. The project's main service also answers at `http://<project>.localhost`: the only published service, or the one called `web` or `app`. Browsers resolve `*.localhost` to the machine itself, so nothing needs to be set up.
+
+```yaml
+services:
+  web:
+    build: .
+    port: 8080
+    domains: [notes.example.com, www.notes.example.com]
+```
+
+`domains` adds names of your own. Point their DNS records at the machine and let the proxy listen on a public address (`berthd --edge 0.0.0.0:80`). A domain belongs to one service on the whole harbor. Changing `domains` does not restart the container.
+
+The proxy passes the original `Host` header on and sets `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`. It speaks plain HTTP.
 
 ## Volumes
 
@@ -96,7 +113,7 @@ Anything without a counterpart in berth is listed, both on the terminal and as c
 | compose | berth.yml |
 | --- | --- |
 | `image`, `build` (`context`, `dockerfile`, `args`), `command` | the same fields |
-| `ports` | the first TCP port becomes `port` and its published port `host_port`; further ports stay reachable inside the project; UDP ports are left out |
+| `ports` | the first TCP port becomes `port` and its published port `host_port`, except host port 80, which is left to berth's proxy; further ports stay reachable inside the project; UDP ports are left out |
 | no `ports` | `expose: internal`, with `port` from `expose` if given |
 | `environment` | `env`. `${VAR:-default}` takes the default. A value that compose fills in from the shell is listed. |
 | `env_file`, and `${VAR}` for a variable in `.env` | `secrets`, with the `berth secrets set` commands to run; values are never copied into berth.yml |

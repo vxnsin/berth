@@ -24,6 +24,7 @@ const DEFAULT_URL: &str = "http://127.0.0.1:7070";
 struct Health {
     version: String,
     data_dir: Option<String>,
+    edge: Option<String>,
     runtime: RuntimeHealth,
 }
 
@@ -42,6 +43,19 @@ struct AppView {
     image: String,
     status: String,
     url: Option<String>,
+    #[serde(default)]
+    urls: Vec<String>,
+}
+
+impl AppView {
+    /// Names through the proxy, or the plain port while the proxy is off.
+    fn addresses(&self) -> Vec<&str> {
+        if self.urls.is_empty() {
+            self.url.as_deref().into_iter().collect()
+        } else {
+            self.urls.iter().map(String::as_str).collect()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -180,6 +194,10 @@ fn print_health(h: &Health, client: &Client) {
     row("berthd", &client.base, &h.version);
     if let Some(dir) = &h.data_dir {
         row("data", dir, "ok");
+    }
+    match &h.edge {
+        Some(url) => row("proxy", url, "ok"),
+        None => row("proxy", "off, apps answer on their ports", "-"),
     }
     if h.runtime.ok {
         let v = format!(
@@ -428,14 +446,14 @@ fn list(client: &Client) -> Out {
     for a in apps {
         let image = match a.image.strip_prefix("sha256:") {
             Some(id) => format!("built {}", id.chars().take(12).collect::<String>()),
-            None => a.image,
+            None => a.image.clone(),
         };
         println!(
             "{:<20} {:<11} {:<30} {}",
             a.name,
             a.status,
             image,
-            a.url.unwrap_or_default()
+            a.addresses().first().copied().unwrap_or_default()
         );
     }
     Ok(())

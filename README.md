@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-berth runs containers on your own machine and keeps them running. You tell it which image to run, or describe a whole project in a `berth.yml`, and berth builds or pulls the images, starts the containers, publishes their ports on localhost and puts them back if a container goes missing. `berthd` is the control plane, a single Rust binary with the dashboard built in. `berth` is the command line. Containers run on Docker. Everyone signs in, and what they may do depends on their role.
+berth runs containers on your own machine and keeps them running. You tell it which image to run, or describe a whole project in a `berth.yml`, and berth builds or pulls the images, starts the containers, gives each app a name like `http://web.localhost` and puts them back if a container goes missing. `berthd` is the control plane, a single Rust binary with the dashboard built in. `berth` is the command line. Containers run on Docker. Everyone signs in, and what they may do depends on their role.
 
 <p align="center">
   <img src="assets/dashboard.png" alt="The berth dashboard" width="900">
@@ -16,6 +16,7 @@ $ berth init --local
 
   berthd     http://127.0.0.1:7070              0.1.0
   data       /home/you/.local/share/berth       ok
+  proxy      http://berth.localhost:7080        ok
   docker     27.5.1 (linux)                     ok
 
   started   http://127.0.0.1:7070
@@ -38,7 +39,7 @@ $ berth deploy web --image traefik/whoami --port 80
 
 $ berth ls
 NAME                 STATUS      IMAGE                          URL
-web                  running     traefik/whoami                 http://127.0.0.1:20000
+web                  running     traefik/whoami                 http://web.localhost:7080
 ```
 
 ## How apps run
@@ -49,7 +50,7 @@ An app is a name, an image, an optional container port and environment variables
 - Containers of deleted apps are removed.
 - This runs after every change and every 15 seconds.
 
-Ports are published on `127.0.0.1` only. Without `--host-port`, berth picks a free port from 20000 upward and keeps it across updates. Containers get Docker's `unless-stopped` restart policy, so a crashed process comes back without berth.
+Container ports are published on `127.0.0.1` only. Without `--host-port`, berth picks a free port from 20000 upward and keeps it across updates. Containers get Docker's `unless-stopped` restart policy, so a crashed process comes back without berth.
 
 Every change runs as a job with steps (`pull`, `create`, `start`, `check`). The CLI prints them as they finish, and the dashboard shows them live. If a container exits during `check`, the job fails and shows its last log lines.
 
@@ -105,6 +106,8 @@ deploy notes-web
   health     GET 127.0.0.1:20001/health         ok
 
 notes is up
+  http://notes.localhost:7080
+  http://notes-web.localhost:7080
 ```
 
 The services share a network, so `web` reaches the database at `db:5432`. `expose: internal` keeps a service off the host entirely. Secrets are stored encrypted in berthd and never appear in berth.yml or in the API. `berth up` builds and deploys the services in `depends_on` order, removes services that left the file and leaves unchanged ones alone. `berth down notes` removes the project and keeps its volumes unless you add `--volumes`.
@@ -112,6 +115,18 @@ The services share a network, so `web` reaches the database at `db:5432`. `expos
 A folder with a compose.yml or werft.yml needs no berth.yml: `berth up` translates the file and lists what it had to leave out. `berth new` writes that translation to a berth.yml you can edit, or starts one from a Dockerfile. `berth export` turns any project or app back into a berth.yml.
 
 [docs/berth-yml.md](docs/berth-yml.md) describes every field and how compose and werft fields map, and [examples/hello](examples/hello) is a small project to try. `berth validate` checks a file and names the line of each mistake. Editors with the YAML language server read [schema/berth.schema.json](schema/berth.schema.json) for completion.
+
+## Names instead of ports
+
+`berthd` has a built-in proxy. An app deployed as `blog` opens at `http://blog.localhost`, the project `notes` at `http://notes.localhost` and the dashboard at `http://berth.localhost`. Browsers resolve `*.localhost` on their own, so this works without DNS or a hosts file. When port 80 is taken or needs root, the proxy uses 7080 and the addresses carry that port. `berth ls` and the dashboard show the exact address, and the direct one on `127.0.0.1:<host port>` keeps working.
+
+Services in berth.yml can list their own `domains`, such as `notes.example.com`. To serve them to other machines, start the proxy on a public address:
+
+```sh
+berthd --edge 0.0.0.0:80
+```
+
+The `.localhost` names and the dashboard still answer only on the machine itself. WebSockets and streamed responses pass through. The proxy speaks HTTP; for HTTPS, put a TLS proxy on the same machine in front of it, and its `X-Forwarded-Proto` reaches the app.
 
 ## Accounts
 
@@ -141,7 +156,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth init --local` | start `berthd` in the background if it is not running, check Docker and create the owner on a new harbor (`--email <e>`) |
 | `berth login`, `logout` | sign in and save a token for this `berthd`, or revoke it |
 | `berth whoami` | your account, role and the scopes of the token in use |
-| `berth status` | `berthd` version, data directory and Docker engine |
+| `berth status` | `berthd` version, data directory, proxy address and Docker engine |
 | `berth deploy <name> --image <image>` | create or update an app and run it. Options: `--port <n>`, `--host-port <n>`, `-e KEY=VALUE` (repeatable) |
 | `berth ls` | apps with status and address |
 | `berth validate [folder]` | check a berth.yml (`-f <file>` for another name) and print `file:line:column` for each problem |
@@ -169,12 +184,13 @@ The look (black, red, JetBrains Mono, pixel tiles) lives in `web/src/theme.css`.
 ## berthd
 
 ```sh
-berthd --listen 127.0.0.1:7070 --data /path/to/data
+berthd --listen 127.0.0.1:7070 --edge 127.0.0.1:80 --data /path/to/data
 ```
 
 | option | env | default |
 | --- | --- | --- |
 | `--listen <addr>` | `BERTH_LISTEN` | `127.0.0.1:7070` |
+| `--edge <addr>` | `BERTH_EDGE` | `127.0.0.1:80`, or `127.0.0.1:7080` when that is not available. `off` runs without the proxy |
 | `--data <dir>` | `BERTH_DATA` | `~/.local/share/berth`, `~/Library/Application Support/berth` on macOS, `%LOCALAPPDATA%\berth` on Windows |
 
 The data directory holds `berth.db` and `secrets.key`, the key that encrypts secrets (ChaCha20-Poly1305). Back them up together: secrets cannot be read without the key.
@@ -187,7 +203,7 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 
 | method | path | |
 | --- | --- | --- |
-| `GET` | `/api/health` | version and Docker engine, plus the data directory when signed in |
+| `GET` | `/api/health` | version, proxy address and Docker engine, plus the data directory when signed in |
 | `GET` | `/api/auth/state` | whether the harbor still needs its first account, and who you are |
 | `POST` | `/api/auth/setup`, `/api/auth/login` | `{"email", "password", "code", "token_name"}`: with `token_name` the answer holds a new API token, otherwise it sets the cookie |
 | `POST` | `/api/auth/logout` | ends the session or revokes the token in use |

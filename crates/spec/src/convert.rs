@@ -472,7 +472,12 @@ fn compose_ports(cx: &mut ComposeCtx, svc: &str, m: &Mapping, s: &mut Service) {
     }
     if let Some((host, port)) = ports.first() {
         s.port = Some(*port);
-        s.host_port = *host;
+        s.host_port = host.filter(|h| *h != 80);
+        if *host == Some(80) {
+            cx.notes.push(format!(
+                "{svc}: host port 80 belongs to berth's proxy, which serves the app by name; berth picks another port for direct access"
+            ));
+        }
         s.expose = Expose::Local;
         if ports.len() > 1 {
             let rest: Vec<String> = ports[1..].iter().map(|(_, c)| c.to_string()).collect();
@@ -1396,6 +1401,15 @@ source:
         assert_eq!(f.services["db"].secrets, ["POSTGRES_PASSWORD"]);
         assert!(c.notes.join("\n").contains("werft checked /healthz"));
         assert!(from_werft("schema: 1\nname: x\nruntime:\n  type: none\n", &none).is_err());
+    }
+
+    #[test]
+    fn compose_leaves_port_80_to_the_proxy() {
+        let text = "services:\n  web:\n    image: nginx\n    ports: ['80:80']\n";
+        let c = from_compose(text, "site", &BTreeMap::new(), &none).unwrap();
+        let web = &roundtrip(&c).services["web"];
+        assert_eq!((web.port, web.host_port), (Some(80), None));
+        assert!(c.notes[0].contains("host port 80"), "{:?}", c.notes);
     }
 
     #[test]

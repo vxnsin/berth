@@ -94,6 +94,16 @@
           "enum": ["local", "internal"],
           "default": "local"
         },
+        "domains": {
+          "description": "Host names berth's proxy forwards to this service, like notes.example.com. Needs port and expose: local.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 253,
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+          }
+        },
         "env": {
           "description": "Environment variables.",
           "type": "object",

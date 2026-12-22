@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { api, useLive, type App } from "../api";
+import { addressOf, api, useLive, type App } from "../api";
 import { useMe } from "../auth";
 import { Mosaic } from "../Mosaic";
 import { Link } from "../router";
 import { Box, Status, duration } from "../ui";
 
 function AppRow({ a, child }: { a: App; child?: boolean }) {
+  const address = addressOf(a);
   return (
     <tr>
       <td className={child ? "svc" : undefined}>
@@ -18,9 +19,9 @@ function AppRow({ a, child }: { a: App; child?: boolean }) {
       </td>
       <td className="m">{a.built ? <span className="d">built from source</span> : a.image}</td>
       <td>
-        {a.url ? (
-          <a href={a.url} target="_blank" rel="noreferrer" className="p">
-            {a.url.replace("http://", "")}
+        {address ? (
+          <a href={address} target="_blank" rel="noreferrer" className="p">
+            {address.replace("http://", "")}
           </a>
         ) : (
           <span className="d">{a.expose === "internal" ? "inside the project" : "no port"}</span>
@@ -106,6 +107,18 @@ export function Overview() {
                 <div>
                   <dt>uptime</dt>
                   <dd>{duration(h.uptime_secs + Math.floor((now - loadedAt) / 1000))}</dd>
+                </div>
+                <div>
+                  <dt>proxy</dt>
+                  <dd>
+                    {h.edge ? (
+                      <a href={h.edge} className="p">
+                        {h.edge}
+                      </a>
+                    ) : (
+                      <span className="d">off, apps answer on their ports</span>
+                    )}
+                  </dd>
                 </div>
                 <div>
                   <dt>data</dt>

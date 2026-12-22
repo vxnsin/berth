@@ -194,9 +194,13 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
                   <dt>address</dt>
                   <dd>
                     {a.url ? (
-                      <a href={a.url} target="_blank" rel="noreferrer" className="p">
-                        {a.url}
-                      </a>
+                      (a.urls.length ? a.urls : [a.url]).map((u) => (
+                        <div key={u}>
+                          <a href={u} target="_blank" rel="noreferrer" className="p">
+                            {u}
+                          </a>
+                        </div>
+                      ))
                     ) : (
                       <span className="d">no port published</span>
                     )}

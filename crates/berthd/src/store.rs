@@ -67,6 +67,8 @@ pub struct Extra {
     /// The image was built by berth, so there is nothing to pull.
     #[serde(default)]
     pub built: bool,
+    #[serde(default)]
+    pub domains: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
