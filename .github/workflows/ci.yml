@@ -182,13 +182,15 @@ jobs:
 
   install-distros:
     needs: build
-    name: install on ${{ matrix.image }}
+    name: install on ${{ matrix.image }}${{ matrix.with }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           - { image: "debian:12", prepare: "apt-get update -qq && apt-get install -y -qq curl" }
+          - { image: "debian:13", prepare: "apt-get update -qq && apt-get install -y -qq curl" }
+          - { image: "debian:13", with: " with docker.io but no docker command", prepare: "apt-get update -qq && apt-get install -y -qq --no-install-recommends curl docker.io" }
           - { image: "ubuntu:22.04", prepare: "apt-get update -qq && apt-get install -y -qq curl" }
           - { image: "fedora:latest", prepare: "true" }
           - { image: "archlinux:latest", prepare: "true" }
@@ -203,6 +205,7 @@ jobs:
       - run: |
           docker run --rm -v "$PWD:/src:ro" -e BERTH_DOWNLOAD=file:///src/dist ${{ matrix.image }} sh -ec '
             ${{ matrix.prepare }}
+            if command -v docker; then echo "docker is there before the setup"; exit 1; fi
             sh /src/install/install.sh
             docker --version
             berth version
