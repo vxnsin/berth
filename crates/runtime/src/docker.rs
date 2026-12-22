@@ -9,9 +9,9 @@ use bollard::models::{
 use bollard::query_parameters::{
     BuildImageOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
     InspectContainerOptions, InspectImageOptions, InspectNetworkOptions,
-    ListContainersOptionsBuilder, ListVolumesOptions, LogsOptionsBuilder,
-    RemoveContainerOptionsBuilder, RemoveVolumeOptions, RenameContainerOptionsBuilder,
-    StopContainerOptionsBuilder,
+    ListContainersOptionsBuilder, ListImagesOptionsBuilder, ListVolumesOptions, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder, RemoveImageOptions, RemoveVolumeOptions,
+    RenameContainerOptionsBuilder, StopContainerOptionsBuilder, TagImageOptionsBuilder,
 };
 use futures_util::{StreamExt, TryStreamExt};
 
@@ -314,6 +314,40 @@ impl Runtime for Docker {
             Err(RuntimeError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    async fn tag(&self, image: &str, repo: &str, tag: &str) -> Result<()> {
+        let opts = TagImageOptionsBuilder::default()
+            .repo(repo)
+            .tag(tag)
+            .build();
+        self.client()?
+            .tag_image(image, Some(opts))
+            .await
+            .map_err(map_err)
+    }
+
+    async fn tags(&self, repo: &str) -> Result<Vec<String>> {
+        let filters = HashMap::from([("reference", vec![repo.to_owned()])]);
+        let opts = ListImagesOptionsBuilder::default()
+            .filters(&filters)
+            .build();
+        let images = self.client()?.list_images(Some(opts)).await;
+        Ok(images
+            .map_err(map_err)?
+            .iter()
+            .flat_map(|i| &i.repo_tags)
+            .filter_map(|t| t.strip_prefix(repo)?.strip_prefix(':'))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    async fn untag(&self, name: &str) -> Result<()> {
+        self.client()?
+            .remove_image(name, None::<RemoveImageOptions>, None)
+            .await
+            .map(|_| ())
+            .map_err(map_err)
     }
 
     async fn digests(&self, image: &str) -> Result<Vec<String>> {

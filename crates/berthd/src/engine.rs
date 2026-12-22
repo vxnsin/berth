@@ -235,6 +235,10 @@ fn next_container_name(app: &str) -> String {
     format!("berth-{app}_next")
 }
 
+fn release_repo(app: &str) -> String {
+    format!("berth-release/{app}")
+}
+
 pub fn network_name(project: &str) -> String {
     format!("berth-{project}")
 }
@@ -1538,7 +1542,9 @@ impl<R: Runtime> Engine<R> {
     async fn run_job(&self, id: u64, name: &str, action: &str) -> Result<(), String> {
         let job = Some(id);
         if action == "delete" {
-            return self.remove_all(name, job).await;
+            self.remove_all(name, job).await?;
+            self.drop_images(name).await;
+            return Ok(());
         }
         let app = self
             .store
@@ -1565,8 +1571,44 @@ impl<R: Runtime> Engine<R> {
             self.store
                 .record_release(&ran, id.as_deref())
                 .map_err(|e| format!("database: {e}"))?;
+            self.keep_image(name).await;
+            self.drop_images(name).await;
         }
         Ok(())
+    }
+
+    /// Names the image of the live release. Docker may drop an image that lost its tag to a
+    /// newer one, and a rollback needs it.
+    async fn keep_image(&self, name: &str) {
+        let live = self
+            .store
+            .releases(name)
+            .unwrap_or_default()
+            .into_iter()
+            .next();
+        let Some((n, id)) = live.and_then(|r| Some((r.n, r.image_id?))) else {
+            return;
+        };
+        let tagged = self
+            .runtime
+            .tag(&id, &release_repo(name), &n.to_string())
+            .await;
+        if let Err(e) = tagged {
+            eprintln!("berthd: cannot keep the image of {name}: {e}");
+        }
+    }
+
+    /// Lets go of images no release needs any more.
+    async fn drop_images(&self, name: &str) {
+        let Ok(releases) = self.store.releases(name) else {
+            return;
+        };
+        let repo = release_repo(name);
+        for tag in self.runtime.tags(&repo).await.unwrap_or_default() {
+            if !releases.iter().any(|r| r.n.to_string() == tag) {
+                let _ = self.runtime.untag(&format!("{repo}:{tag}")).await;
+            }
+        }
     }
 
     async fn containers_of(&self, name: &str) -> Result<Vec<ContainerInfo>, String> {
@@ -1721,6 +1763,7 @@ impl<R: Runtime> Engine<R> {
                 });
             }
         } else {
+            self.keep_image(&app.name).await;
             self.step(job, "pull", &app.image);
             self.runtime
                 .pull(&app.image)
@@ -2216,6 +2259,7 @@ mod tests {
         registry: Mutex<BTreeMap<String, String>>,
         networks: Mutex<BTreeSet<String>>,
         removed_volumes: Mutex<Vec<String>>,
+        tags: Mutex<BTreeMap<String, String>>,
         seen_volumes: Mutex<BTreeSet<String>>,
         next: AtomicU64,
         /// Images whose containers exit at once.
@@ -2326,6 +2370,22 @@ mod tests {
                 .unwrap()
                 .contains(image)
                 .then(|| image.to_owned()))
+        }
+        async fn tag(&self, image: &str, repo: &str, tag: &str) -> berth_runtime::Result<()> {
+            let name = format!("{repo}:{tag}");
+            self.tags.lock().unwrap().insert(name, image.into());
+            Ok(())
+        }
+        async fn tags(&self, repo: &str) -> berth_runtime::Result<Vec<String>> {
+            let tags = self.tags.lock().unwrap();
+            let mine = tags
+                .keys()
+                .filter_map(|t| t.strip_prefix(repo)?.strip_prefix(':'));
+            Ok(mine.map(str::to_owned).collect())
+        }
+        async fn untag(&self, name: &str) -> berth_runtime::Result<()> {
+            self.tags.lock().unwrap().remove(name);
+            Ok(())
         }
         async fn digests(&self, image: &str) -> berth_runtime::Result<Vec<String>> {
             Ok(vec![image.to_owned()])
@@ -3279,6 +3339,26 @@ services:
         let (state, detail) = image_state(&i).await;
         assert_eq!(state, ImageState::Unknown);
         assert!(detail.unwrap().contains("no such image"));
+    }
+
+    #[tokio::test]
+    async fn keeps_the_images_of_releases() {
+        let e = engine();
+        let tags = |e: &Engine<Fake>| -> Vec<String> {
+            e.runtime.tags.lock().unwrap().keys().cloned().collect()
+        };
+        for i in 1..=12 {
+            let image = format!("nginx:{i}");
+            e.runtime.images.lock().unwrap().insert(image.clone());
+            assert_eq!(deploy(&e, &image).await.state, RunState::Ok);
+        }
+        let kept = tags(&e);
+        assert_eq!(kept.len(), 10, "{kept:?}");
+        assert!(kept.contains(&"berth-release/web:12".into()));
+        assert!(!kept.contains(&"berth-release/web:2".into()));
+        let id = e.delete("web").unwrap();
+        wait(&e, id).await;
+        assert!(tags(&e).is_empty());
     }
 
     #[tokio::test]

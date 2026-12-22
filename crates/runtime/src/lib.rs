@@ -139,6 +139,12 @@ pub trait Runtime: Send + Sync + 'static {
     fn logs(&self, id: &str, follow: bool, tail: usize) -> LogStreamBox;
     /// The image id, or None if the image is not on this machine.
     fn image_id(&self, image: &str) -> impl Future<Output = Result<Option<String>>> + Send;
+    /// Gives an image another name.
+    fn tag(&self, image: &str, repo: &str, tag: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Tags on this machine in a repository.
+    fn tags(&self, repo: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
+    /// Takes a name away; the image goes with its last one.
+    fn untag(&self, name: &str) -> impl Future<Output = Result<()>> + Send;
     /// Digests the image was pulled under; empty when it is not on this machine.
     fn digests(&self, image: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
     /// Digest the registry has for this name now. Pulls nothing.
