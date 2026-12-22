@@ -128,7 +128,7 @@ install_docker() {
       as_root apt-get update -qq
       # Debian 13 moved the docker command out of docker.io; older releases have no docker-cli.
       cli=''
-      if apt-cache show docker-cli >/dev/null 2>&1; then cli=docker-cli; fi
+      if apt-cache show docker-cli >/dev/null 2>&1; then cli="docker-cli"; fi
       as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends docker.io $cli iptables ca-certificates >/dev/null
     elif have dnf && dnf -q info moby-engine >/dev/null 2>&1; then
       as_root dnf install -y -q moby-engine
