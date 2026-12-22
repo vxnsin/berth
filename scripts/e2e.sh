@@ -204,10 +204,12 @@ grep -Eq '^moving .* available +off$' <<<"$images" || fail "the newer image was 
 via moving.localhost / | grep -q "Name: one" || fail "the image changed without being asked to"
 "$berth" images update moving
 via moving.localhost / | grep -q "Name: two" || fail "the update did not install the new image"
-"$berth" images | grep -Eq '^moving .* newest ' || fail "the updated app does not count as current"
+images=$("$berth" images)
+grep -Eq '^moving .* newest ' <<<"$images" || fail "the updated app does not count as current"
 "$berth" rollback moving
 via moving.localhost / | grep -q "Name: one" || fail "rollback did not bring the old image back"
-"$berth" images | grep -Eq '^moving .* fixed ' || fail "a rolled back app is not fixed"
+images=$("$berth" images)
+grep -Eq '^moving .* fixed ' <<<"$images" || fail "a rolled back app is not fixed"
 "$berth" images update moving
 
 say "automatic updates install a newer image"
@@ -216,7 +218,8 @@ publish three
 "$berth" images check
 for _ in $(seq 1 30); do via moving.localhost / | grep -q "Name: three" && break; sleep 1; done
 via moving.localhost / | grep -q "Name: three" || fail "the automatic update did not happen"
-"$berth" audit --action app.update | grep -q berthd || fail "the automatic update is not in the audit log"
+updates=$("$berth" audit --action app.update)
+grep -q berthd <<<"$updates" || fail "the automatic update is not in the audit log"
 "$berth" rm moving
 docker rm -f e2e-registry >/dev/null
 
