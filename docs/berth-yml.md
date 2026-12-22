@@ -47,7 +47,7 @@ Every service has either `image` or `build`.
 | `command` | replaces the image's command. A list runs as is, a string runs through `/bin/sh -c` |
 | `port` | port the container listens on |
 | `expose` | `local` (default) publishes `port` on `127.0.0.1`. `lan` does the same and gives the service a name in the local network, see below. `internal` publishes nothing; other services of the project still reach it |
-| `host_port` | port on `127.0.0.1` for a `local` service. Without it berth picks a free one from 20000 up and keeps it |
+| `host_port` | port on `127.0.0.1` for a `local` service. Without it berth picks a free one from 20000 up, which can change with a deploy. A fixed port means a short break on every deploy, since the old container has to leave it first |
 | `domains` | host names the proxy forwards to this service, like `[notes.example.com]`, see below. Needs `port` and `expose: local` or `lan` |
 | `env` | environment variables. Numbers and `true`/`false` need no quotes |
 | `secrets` | names of variables whose values are stored encrypted in berthd, see below |
@@ -104,7 +104,7 @@ berthd encrypts each value with ChaCha20-Poly1305. The key is `secrets.key` in i
 
 `berth up` builds what needs building and then deploys every service in `depends_on` order, one after another. If one fails, `berth up` skips the deploys after it and reports the failure. berthd stores the new settings either way, and its regular check every 15 seconds keeps bringing each service to them, like any other app. A service that disappeared from berth.yml is removed. Running `berth up` again without changes leaves the containers alone.
 
-Apps of a project are changed through berth.yml: `berth deploy` and `berth rm` refuse them, while `start`, `stop`, `restart` and `logs` work as for any app.
+Apps of a project are changed through berth.yml: `berth deploy` and `berth rm` refuse them, while `start`, `stop`, `restart`, `rollback` and `logs` work as for any app.
 
 ## From compose.yml, werft.yml or a Dockerfile
 

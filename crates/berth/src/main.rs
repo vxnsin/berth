@@ -138,6 +138,8 @@ fn main() -> ExitCode {
         Some("deploy") => deploy(&client, &rest),
         Some("ls" | "apps") => list(&client),
         Some(a @ ("start" | "stop" | "restart")) => action(&client, a, &rest),
+        Some("releases") => releases(&client, &rest),
+        Some("rollback") => rollback(&client, &rest),
         Some("rm") => remove(&client, &rest),
         Some("logs") => logs(&client, &rest),
         Some(other) => {
@@ -169,6 +171,8 @@ fn usage() -> String {
            [--port <n>] [--host-port <n>] [-e KEY=VALUE]...\n  \
            ls                           list apps\n  \
            start|stop|restart <name>    change whether an app runs\n  \
+           releases <name>              list the versions an app ran\n  \
+           rollback <name> [--to <n>]   go back to the version before, or to release n\n  \
            rm <name>                    delete an app and its container\n  \
            logs <name> [-f] [--tail n]  print container output\n  \
            validate [file|folder]       check a berth.yml and show line and reason\n  \
@@ -438,6 +442,61 @@ fn action(client: &Client, cmd: &str, args: &[String]) -> Out {
         client.post(&format!("/api/apps/{name}/{cmd}"), None),
     )?;
     follow(client, acc.job)
+}
+
+#[derive(Deserialize)]
+struct Release {
+    n: i64,
+    image: String,
+    live: bool,
+    live_at: i64,
+    changes: Vec<String>,
+}
+
+fn releases(client: &Client, args: &[String]) -> Out {
+    let name = one_name(args, "releases")?;
+    let list: Vec<Release> = api(client, client.get(&format!("/api/apps/{name}/releases")))?;
+    if list.is_empty() {
+        println!("no deploy of {name} has succeeded yet");
+        return Ok(());
+    }
+    println!(
+        "{:<9} {:<34} {:<16} CHANGES",
+        "RELEASE", "IMAGE", "WENT LIVE"
+    );
+    for r in list {
+        println!(
+            "{:<9} {:<34} {:<16} {}",
+            format!("{}{}", r.n, if r.live { " live" } else { "" }),
+            r.image.chars().take(33).collect::<String>(),
+            account::ago(r.live_at),
+            r.changes.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn rollback(client: &Client, args: &[String]) -> Out {
+    let usage = || Fail("usage: berth rollback <name> [--to <release>]".into());
+    let (name, to) = match args {
+        [name] if !name.starts_with('-') => (name, None),
+        [name, flag, n] if flag == "--to" => (name, Some(n.parse::<i64>().map_err(|_| usage())?)),
+        _ => return Err(usage()),
+    };
+    #[derive(Deserialize)]
+    struct Started {
+        job: u64,
+        release: i64,
+    }
+    let s: Started = api(
+        client,
+        client.post(
+            &format!("/api/apps/{name}/rollback"),
+            Some(&json!({ "to": to })),
+        ),
+    )?;
+    println!("  {name} goes back to release {}", s.release);
+    follow(client, s.job)
 }
 
 fn remove(client: &Client, args: &[String]) -> Out {

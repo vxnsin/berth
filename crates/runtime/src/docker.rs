@@ -10,7 +10,7 @@ use bollard::query_parameters::{
     BuildImageOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
     InspectImageOptions, InspectNetworkOptions, ListContainersOptionsBuilder, ListVolumesOptions,
     LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveVolumeOptions,
-    StopContainerOptionsBuilder,
+    RenameContainerOptionsBuilder, StopContainerOptionsBuilder,
 };
 use futures_util::{StreamExt, TryStreamExt};
 
@@ -245,6 +245,14 @@ impl Runtime for Docker {
                 .await
                 .map_err(map_err),
         )
+    }
+
+    async fn rename(&self, id: &str, name: &str) -> Result<()> {
+        let opts = RenameContainerOptionsBuilder::default().name(name).build();
+        self.client()?
+            .rename_container(id, opts)
+            .await
+            .map_err(map_err)
     }
 
     fn logs(&self, id: &str, follow: bool, tail: usize) -> LogStreamBox {

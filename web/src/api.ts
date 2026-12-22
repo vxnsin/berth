@@ -34,6 +34,17 @@ export type App = {
   memory?: number;
   cpus?: number;
   built: boolean;
+  fixed_port: boolean;
+};
+
+export type Release = {
+  n: number;
+  image: string;
+  image_id: string | null;
+  live: boolean;
+  created_at: number;
+  live_at: number;
+  changes: string[];
 };
 
 /** The app's address by name, or its port on this machine while the proxy is off. */
@@ -158,6 +169,8 @@ export const api = {
   app: (name: string) => call<App>("GET", `/api/apps/${encodeURIComponent(name)}`),
   jobs: () => call<Job[]>("GET", "/api/jobs"),
   apply: (input: AppInput) => call<{ job: number; app: App }>("POST", "/api/apps", input),
+  releases: (name: string) => call<Release[]>("GET", `/api/apps/${encodeURIComponent(name)}/releases`),
+  rollback: (name: string, to: number) => call<{ job: number }>("POST", `/api/apps/${encodeURIComponent(name)}/rollback`, { to }),
   action: (name: string, action: "start" | "stop" | "restart") =>
     call<{ job: number }>("POST", `/api/apps/${encodeURIComponent(name)}/${action}`),
   remove: (name: string) => call<{ job: number }>("DELETE", `/api/apps/${encodeURIComponent(name)}`),

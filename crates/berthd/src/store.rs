@@ -32,7 +32,7 @@ impl Desired {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct App {
     pub name: String,
     pub image: String,
@@ -69,6 +69,12 @@ pub struct Extra {
     pub built: bool,
     #[serde(default)]
     pub domains: Vec<String>,
+    /// The host port was asked for, so a deploy must not move the app to another one.
+    #[serde(default)]
+    pub fixed_port: bool,
+    /// Image id that runs instead of whatever `image` points at now; set by a rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,9 +168,22 @@ impl Store {
         if version < 4 {
             conn.execute_batch(crate::certs::SCHEMA)?;
         }
-        Ok(Store {
+        if version < 5 {
+            conn.execute_batch(crate::releases::SCHEMA)?;
+        }
+        let store = Store {
             conn: Arc::new(Mutex::new(conn)),
-        })
+        };
+        if version < 5 {
+            for mut app in store.list()? {
+                app.extra.fixed_port = app
+                    .host_port
+                    .is_some_and(|p| !crate::engine::HOST_PORTS.contains(&p));
+                store.upsert(&app)?;
+                store.record_release(&app, None)?;
+            }
+        }
+        Ok(store)
     }
 
     fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<App> {
@@ -359,6 +378,7 @@ impl Store {
 
     pub fn delete(&self, name: &str) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM releases WHERE app = ?1", [name])?;
         Ok(conn.execute("DELETE FROM apps WHERE name = ?1", [name])? > 0)
     }
 }

@@ -55,6 +55,55 @@ function Domains({ app, canRetry }: { app: string; canRetry: boolean }) {
   );
 }
 
+function Releases({ app, busy, canDeploy }: { app: string; busy: boolean; canDeploy: boolean }) {
+  const list = useLive(() => api.releases(app), 60_000);
+  const [ask, setAsk] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const back = (n: number) => {
+    setAsk(null);
+    setError(null);
+    api.rollback(app, n).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+  };
+  const all = list.data ?? [];
+  return (
+    <Box title="releases">
+      {(error ?? list.error) && <div className="r pad">{error ?? list.error}</div>}
+      {list.data && all.length === 0 && <div className="pad d">no deploy has succeeded yet</div>}
+      <dl className="kv">
+        {all.map((r) => (
+          <div key={r.n}>
+            <dt>#{r.n}</dt>
+            <dd>
+              <div className="wrap">
+                {r.image} {r.live && <span className="ok">live</span>} <span className="d">{ago(r.live_at)}</span>
+              </div>
+              {r.changes.length > 0 && <div className="d">changed {r.changes.join(", ")}</div>}
+              {!r.live && canDeploy && (
+                <div className="actions">
+                  {ask === r.n ? (
+                    <>
+                      <button className="btn primary" disabled={busy} onClick={() => back(r.n)}>
+                        yes, run #{r.n}
+                      </button>
+                      <button className="btn" onClick={() => setAsk(null)}>
+                        no
+                      </button>
+                    </>
+                  ) : (
+                    <button className="btn" disabled={busy} onClick={() => setAsk(r.n)}>
+                      roll back
+                    </button>
+                  )}
+                </div>
+              )}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </Box>
+  );
+}
+
 function useLogs(name: string, enabled: boolean, key: string) {
   const [text, setText] = useState("");
   const [state, setState] = useState<"idle" | "live" | "ended" | "none">("idle");
@@ -350,6 +399,8 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
               {job ? <JobView job={job} /> : <div className="pad d">no jobs since berthd started</div>}
             </Box>
           </div>
+
+          <Releases app={name} busy={busy} canDeploy={can("deploy")} />
 
           {a.domains.length > 0 && <Domains app={name} canRetry={can("deploy")} />}
 

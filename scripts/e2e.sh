@@ -31,6 +31,7 @@ if [ -n "${CI:-}" ]; then
 fi
 
 cleanup() {
+  docker rm -f berth-roll berth-roll_next >/dev/null 2>&1 || true
   docker rm -f berth-lantest-web berth-lantest-hidden >/dev/null 2>&1 || true
   docker network rm berth-lantest >/dev/null 2>&1 || true
   docker rm -f e2e-pebble e2e-pebble-files berth-secure-web >/dev/null 2>&1 || true
@@ -134,6 +135,31 @@ wait_for "Name: second" 40
 say "missing image fails the deploy"
 if "$berth" deploy broken --image berth-e2e/does-not-exist:1; then fail "deploy of a missing image succeeded"; fi
 "$berth" rm broken
+
+say "a deploy loses no request"
+"$berth" deploy roll --image traefik/whoami --port 80 -e WHOAMI_NAME=one
+while [ ! -e "$BERTH_DATA/rolled" ]; do code_of roll.localhost || true; echo; sleep 0.05; done >"$BERTH_DATA/codes" &
+watcher=$!
+"$berth" deploy roll --image traefik/whoami --port 80 -e WHOAMI_NAME=two
+touch "$BERTH_DATA/rolled"
+wait "$watcher"
+sort "$BERTH_DATA/codes" | uniq -c
+[ "$(sort -u "$BERTH_DATA/codes")" = 200 ] || fail "requests failed during the deploy"
+[ "$(wc -l <"$BERTH_DATA/codes")" -gt 20 ] || fail "too few requests to tell"
+via roll.localhost / | grep -q "Name: two" || fail "the new version does not answer"
+[ "$(docker ps -a --filter label=berth.app=roll --format '{{.Names}}')" = berth-roll ] || fail "expected only berth-roll"
+
+say "a failed deploy leaves the old version running"
+if "$berth" deploy roll --image hello-world --port 80; then fail "an image that exits was deployed"; fi
+via roll.localhost / | grep -q "Name: two" || fail "the old version is gone after a failed deploy"
+
+say "rollback"
+"$berth" rollback roll
+via roll.localhost / | grep -q "Name: one" || fail "rollback did not bring the first version back"
+list=$("$berth" releases roll)
+echo "$list"
+grep -q "^1 live" <<<"$list" || fail "release 1 is not live"
+"$berth" rm roll
 
 say "rm removes everything"
 "$berth" rm web

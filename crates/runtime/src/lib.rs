@@ -130,6 +130,7 @@ pub trait Runtime: Send + Sync + 'static {
     fn start(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     fn stop(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     fn remove(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
+    fn rename(&self, id: &str, name: &str) -> impl Future<Output = Result<()>> + Send;
     fn logs(&self, id: &str, follow: bool, tail: usize) -> LogStreamBox;
     /// The image id, or None if the image is not on this machine.
     fn image_id(&self, image: &str) -> impl Future<Output = Result<Option<String>>> + Send;

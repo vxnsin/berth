@@ -24,6 +24,7 @@ mod edge;
 mod engine;
 mod lan;
 mod projects_api;
+mod releases;
 mod store;
 mod vault;
 

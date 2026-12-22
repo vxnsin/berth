@@ -50,9 +50,28 @@ An app is a name, an image, an optional container port and environment variables
 - Containers of deleted apps are removed.
 - This runs after every change and every 15 seconds.
 
-Container ports are published on `127.0.0.1` only. Without `--host-port`, berth picks a free port from 20000 upward and keeps it across updates. Containers get Docker's `unless-stopped` restart policy, so a crashed process comes back without berth.
+Container ports are published on `127.0.0.1` only. Without `--host-port`, berth picks a free port from 20000 upward, which can change with a deploy while the proxy runs; the app's name stays. Containers get Docker's `unless-stopped` restart policy, so a crashed process comes back without berth.
 
 Every change runs as a job with steps (`pull`, `create`, `start`, `check`). The CLI prints them as they finish, and the dashboard shows them live. If a container exits during `check`, the job fails and shows its last log lines.
+
+### Updates and rollback
+
+A deploy starts the new container next to the old one. Once it runs and its `health` path answers, the proxy sends requests to it, and two seconds later the old container stops. WebSockets open at that moment are cut and have to reconnect. Other services of a project find both containers under the service name while the new one is being checked.
+
+The old container stops first, and the app is away while the new one starts, when the app has a volume, a fixed host port or no port at all, or when the proxy is off.
+
+If the new container exits or fails its check, berth removes it, keeps or restarts the old one and puts the app's old settings back. In a project the services after the failed one keep their old version too.
+
+```console
+$ berth releases web
+RELEASE   IMAGE                              WENT LIVE        CHANGES
+2 live    nginx:1.29                         5m ago           image
+1         nginx:1.28                         3d ago           
+
+$ berth rollback web
+```
+
+A rollback runs the exact image of that release, even if its tag has moved since, with the settings it had. The image has to be on the machine still. Secrets keep their current values, and data in volumes is not touched. The next `berth up` deploys what berth.yml says again.
 
 ## Projects with berth.yml
 
@@ -186,6 +205,8 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth lan` | whether the local network reaches the dashboard and apps. `on` opens it (`--name <name>` for another name than berth.local), `off` closes it |
 | `berth domains` | domains with their app, certificate and what they resolve to. `retry <domain>` does not wait for the next attempt after a failure |
 | `berth start`, `stop`, `restart <name>` | change whether an app runs |
+| `berth releases <name>` | the last ten versions that ran, when, and what changed |
+| `berth rollback <name> [--to <n>]` | go back to the version before, or to release `n` |
 | `berth rm <name>` | delete an app and its container |
 | `berth logs <name>` | container output, `-f` to follow, `--tail <n>` for more or less history |
 | `berth tokens` | your API tokens. `create <name> --scope deploy --expires 30d`, `rm <id>`, `--all` for everyone's (admins) |
@@ -197,7 +218,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 
 ## Dashboard
 
-Open the address `berthd` listens on and sign in. The overview shows `berthd`, the Docker engine and all apps, with the services of each project grouped under it. A project page shows its services, its berth.yml and its secrets, where you can set or remove values, and takes the project down. Each app has a page with its address, environment, volumes, limits, its berth.yml, the latest job with build output and live logs, plus start, stop, restart, edit and delete. Apps of a project are changed through berth.yml, so they have no edit or delete. "new app" deploys an image from the browser. Buttons your role does not allow are hidden. Under your name you change your profile and password, turn on two-factor sign-in, see your sessions and manage your tokens. Admins also get "team" (people, roles, invite links, all tokens) and "audit".
+Open the address `berthd` listens on and sign in. The overview shows `berthd`, the Docker engine and all apps, with the services of each project grouped under it. A project page shows its services, its berth.yml and its secrets, where you can set or remove values, and takes the project down. Each app has a page with its address, environment, volumes, limits, its berth.yml, the latest job with build output and live logs, its releases with a button to roll back, plus start, stop, restart, edit and delete. Apps of a project are changed through berth.yml, so they have no edit or delete. "new app" deploys an image from the browser. Buttons your role does not allow are hidden. Under your name you change your profile and password, turn on two-factor sign-in, see your sessions and manage your tokens. Admins also get "team" (people, roles, invite links, all tokens) and "audit".
 
 The look (black, red, JetBrains Mono, pixel tiles) lives in `web/src/theme.css`. The tile letters are in `web/src/glyphs.json`, and `node scripts/wordmark.mjs` renders the wordmark and icons in `assets/` from them.
 
@@ -235,6 +256,8 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `POST` | `/api/apps` | create or update: `{"name", "image", "port", "host_port", "env"}`, answers `202` with the job id |
 | `GET`, `DELETE` | `/api/apps/{name}` | one app, or delete it |
 | `POST` | `/api/apps/{name}/start`, `stop`, `restart` | |
+| `GET` | `/api/apps/{name}/releases` | versions that ran, newest first |
+| `POST` | `/api/apps/{name}/rollback` | `{"to": 3}`, or no body for the version before |
 | `GET` | `/api/apps/{name}/logs?follow=true&tail=200` | container output as a text stream |
 | `GET` | `/api/apps/{name}/export` | the app as berth.yml: its project's file, or one written from the app |
 | `POST` | `/api/builds?project=&service=&dockerfile=&args=` | a tar of the build context as the body (up to 512 MiB); answers `202` with the build job, whose `output` holds the build log |

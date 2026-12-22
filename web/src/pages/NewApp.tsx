@@ -32,7 +32,7 @@ export function NewApp({ from }: { from: string | null }) {
         setName(a.name);
         setImage(a.image);
         setPort(a.port ? String(a.port) : "");
-        setHostPort(a.host_port ? String(a.host_port) : "");
+        setHostPort(a.fixed_port && a.host_port ? String(a.host_port) : "");
         setEnv(Object.entries(a.env).map(([k, v]) => `${k}=${v}`).join("\n"));
       })
       .catch((e) => setError(String(e.message ?? e)));

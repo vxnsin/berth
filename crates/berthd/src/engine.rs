@@ -17,13 +17,16 @@ use tokio::sync::broadcast;
 use crate::certs::Certs;
 use crate::edge::Routes;
 use crate::lan::Lan;
+use crate::releases::{ReleaseView, same_settings, views};
 use crate::store::{App, Desired, Extra, Project, Store, now};
 use crate::vault::Vault;
 
 const MAX_JOBS: usize = 200;
 const MAX_OUTPUT: usize = 500;
 const OUTPUT_EVERY: Duration = Duration::from_millis(200);
-const HOST_PORTS: std::ops::Range<u16> = 20000..30000;
+pub const HOST_PORTS: std::ops::Range<u16> = 20000..30000;
+/// How long the reconciler leaves a version alone after it failed while an older one ran.
+const HOLD: Duration = Duration::from_secs(600);
 const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -128,6 +131,16 @@ pub enum EngineError {
     Internal(String),
 }
 
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (EngineError::BadRequest(m)
+        | EngineError::NotFound(m)
+        | EngineError::Conflict(m)
+        | EngineError::Internal(m)) = self;
+        f.write_str(m)
+    }
+}
+
 impl From<rusqlite::Error> for EngineError {
     fn from(e: rusqlite::Error) -> Self {
         EngineError::Internal(format!("database: {e}"))
@@ -166,6 +179,21 @@ pub struct Engine<R: Runtime> {
     lan: OnceLock<Arc<Lan>>,
     /// Built on demand and dropped whenever apps change.
     routes: Mutex<Option<Arc<Routes>>>,
+    /// App → spec hash that failed its checks, and when.
+    held: Mutex<HashMap<String, (String, Instant)>>,
+    /// Host ports of new containers whose app still answers on its old one.
+    new_ports: Arc<Mutex<BTreeSet<u16>>>,
+}
+
+struct NewPort {
+    port: u16,
+    all: Arc<Mutex<BTreeSet<u16>>>,
+}
+
+impl Drop for NewPort {
+    fn drop(&mut self) {
+        self.all.lock().unwrap().remove(&self.port);
+    }
 }
 
 struct Busy {
@@ -197,6 +225,12 @@ fn fnv(data: &str) -> String {
 
 pub fn container_name(app: &str) -> String {
     format!("berth-{app}")
+}
+
+/// Name of a new container while the old one still has the app's name.
+/// App names never contain `_`, so it cannot be another app's.
+fn next_container_name(app: &str) -> String {
+    format!("berth-{app}_next")
 }
 
 pub fn network_name(project: &str) -> String {
@@ -231,7 +265,12 @@ pub fn spec_for(app: &App, revs: &BTreeMap<String, String>) -> ContainerSpec {
         name: network_name(p),
         alias: app.service.clone().unwrap_or_else(|| app.name.clone()),
     });
-    if app.project.is_some() || app.extra != Extra::default() {
+    let extra = Extra {
+        fixed_port: false,
+        pin: None,
+        ..app.extra.clone()
+    };
+    if app.project.is_some() || extra != Extra::default() {
         let secrets: Vec<_> = app
             .extra
             .secrets
@@ -252,13 +291,16 @@ pub fn spec_for(app: &App, revs: &BTreeMap<String, String>) -> ContainerSpec {
             },
         ));
     }
+    if let Some(pin) = &app.extra.pin {
+        canonical.push_str(&format!("\0pin {pin}"));
+    }
     let labels = BTreeMap::from([
         (LABEL_APP.to_owned(), app.name.clone()),
         (LABEL_SPEC.to_owned(), fnv(&canonical)),
     ]);
     ContainerSpec {
         name: container_name(&app.name),
-        image: app.image.clone(),
+        image: app.extra.pin.clone().unwrap_or_else(|| app.image.clone()),
         command: app.extra.command.clone(),
         env: app
             .env
@@ -349,6 +391,8 @@ impl<R: Runtime> Engine<R> {
             certs: OnceLock::new(),
             lan: OnceLock::new(),
             routes: Mutex::new(None),
+            held: Mutex::default(),
+            new_ports: Arc::default(),
         }
     }
 
@@ -550,6 +594,16 @@ impl<R: Runtime> Engine<R> {
         }
     }
 
+    fn step_failed(&self, job: Option<u64>) {
+        if let Some(id) = job {
+            self.update_job(id, |j| {
+                if let Some(s) = j.steps.last_mut().filter(|s| s.state == RunState::Running) {
+                    s.state = RunState::Failed;
+                }
+            });
+        }
+    }
+
     fn finish(&self, id: u64, result: Result<(), String>) {
         self.update_job(id, |j| {
             j.finished_at = Some(now());
@@ -582,16 +636,32 @@ impl<R: Runtime> Engine<R> {
             .filter(|a| a.name != exclude)
             .filter_map(|a| a.host_port)
             .collect();
+        let new_ports = self.new_ports.lock().unwrap().clone();
         HOST_PORTS
             .clone()
             .find(|p| {
                 !used.contains(p)
+                    && !new_ports.contains(p)
                     && !reserved.contains(p)
                     && TcpListener::bind((LOCALHOST, *p)).is_ok()
             })
             .ok_or_else(|| {
                 EngineError::Conflict("no free host port between 20000 and 29999".into())
             })
+    }
+
+    fn new_port(&self, app: &str, current: Option<u16>) -> Result<NewPort, EngineError> {
+        let reserved = current.into_iter().collect();
+        loop {
+            let port = self.pick_host_port(app, &reserved)?;
+            // False when another deploy picked the same port at the same time.
+            if self.new_ports.lock().unwrap().insert(port) {
+                return Ok(NewPort {
+                    port,
+                    all: self.new_ports.clone(),
+                });
+            }
+        }
     }
 
     /// Apps of `project` do not count: within a project berth.yml settles who gets which port.
@@ -608,7 +678,7 @@ impl<R: Runtime> Engine<R> {
         }))
     }
 
-    /// The given host port, the one the app had, or a free one.
+    /// The given host port, the one berth picked for the app before, or a free one.
     fn host_port_for(
         &self,
         name: &str,
@@ -634,6 +704,7 @@ impl<R: Runtime> Engine<R> {
                 Ok(Some(h))
             }
             (Some(_), None) => match existing
+                .filter(|a| !a.extra.fixed_port)
                 .and_then(|a| a.host_port)
                 .filter(|h| !reserved.contains(h))
             {
@@ -706,12 +777,125 @@ impl<R: Runtime> Engine<R> {
             desired: Desired::Running,
             created_at: existing.as_ref().map_or(ts, |a| a.created_at),
             updated_at: ts,
+            extra: Extra {
+                fixed_port: input.host_port.is_some(),
+                ..Default::default()
+            },
             ..Default::default()
         };
         self.store.upsert(&app)?;
         self.emit(Event::Apps);
         let job = self.spawn_job(&app.name, "deploy");
         Ok((app, job))
+    }
+
+    pub fn releases(&self, name: &str) -> Result<Vec<ReleaseView>, EngineError> {
+        if self.store.get(name)?.is_none() {
+            return Err(EngineError::NotFound(format!("no app named '{name}'")));
+        }
+        Ok(views(self.store.releases(name)?))
+    }
+
+    /// Deploys release `to`, or the one that ran before the current one.
+    pub fn rollback(
+        self: &Arc<Self>,
+        name: &str,
+        to: Option<i64>,
+    ) -> Result<(i64, u64), EngineError> {
+        let app = self
+            .store
+            .get(name)?
+            .ok_or_else(|| EngineError::NotFound(format!("no app named '{name}'")))?;
+        let releases = self.store.releases(name)?;
+        let on_live = releases
+            .first()
+            .is_some_and(|r| same_settings(&r.config, &app));
+        let target = match to {
+            Some(n) => releases
+                .iter()
+                .find(|r| r.n == n)
+                .ok_or_else(|| EngineError::NotFound(format!("'{name}' has no release {n}")))?,
+            None => releases
+                .get(usize::from(on_live))
+                .ok_or_else(|| EngineError::Conflict(format!("'{name}' has no earlier release")))?,
+        };
+        if on_live && target.n == releases[0].n {
+            return Err(EngineError::Conflict(format!(
+                "release {} of '{name}' is the current one",
+                target.n
+            )));
+        }
+        let mut next = target.config.clone();
+        next.project = app.project.clone();
+        next.service = app.service.clone();
+        next.created_at = app.created_at;
+        next.updated_at = now();
+        next.desired = Desired::Running;
+        next.extra.pin = target.image_id.clone().filter(|_| !next.extra.built);
+        for d in &next.extra.domains {
+            if let Some(o) = self.domain_owner(d, name)? {
+                return Err(EngineError::Conflict(format!(
+                    "domain {d} of release {} is used by '{o}' now",
+                    target.n
+                )));
+            }
+        }
+        let wanted = next.host_port.filter(|_| next.extra.fixed_port);
+        if let Some(h) = wanted
+            && self.host_port_taken(name, h, None)?
+        {
+            return Err(EngineError::Conflict(format!(
+                "host port {h} of release {} is used by another app now",
+                target.n
+            )));
+        }
+        next.host_port = self.host_port_for(
+            name,
+            next.port.filter(|_| next.expose.published()),
+            wanted,
+            Some(&app),
+            &BTreeSet::new(),
+        )?;
+        self.store.upsert(&next)?;
+        self.emit(Event::Apps);
+        Ok((target.n, self.spawn_job(name, "rollback")))
+    }
+
+    fn domain_owner(&self, domain: &str, except: &str) -> Result<Option<String>, EngineError> {
+        Ok(self
+            .store
+            .list()?
+            .into_iter()
+            .find(|a| a.name != except && a.extra.domains.iter().any(|d| d == domain))
+            .map(|a| a.name))
+    }
+
+    /// Puts the settings of the live release back after `tried` failed.
+    fn revert(&self, tried: &App) -> Result<(), EngineError> {
+        let Some(current) = self.store.get(&tried.name)? else {
+            return Ok(());
+        };
+        // A newer deploy is waiting for its turn.
+        if !same_settings(&current, tried) {
+            return Ok(());
+        }
+        let Some(live) = self.store.releases(&tried.name)?.into_iter().next() else {
+            return Ok(());
+        };
+        let mut back = live.config;
+        back.desired = current.desired;
+        back.created_at = current.created_at;
+        back.updated_at = now();
+        let mut domains = Vec::new();
+        for d in std::mem::take(&mut back.extra.domains) {
+            if self.domain_owner(&d, &back.name)?.is_none() {
+                domains.push(d);
+            }
+        }
+        back.extra.domains = domains;
+        self.store.upsert(&back)?;
+        self.emit(Event::Apps);
+        Ok(())
     }
 
     pub fn set_desired(self: &Arc<Self>, name: &str, desired: Desired) -> Result<u64, EngineError> {
@@ -965,6 +1149,8 @@ impl<R: Runtime> Engine<R> {
                     cpus: s.cpus(),
                     built,
                     domains: s.domains.clone(),
+                    fixed_port: s.host_port.is_some(),
+                    pin: None,
                 },
             };
             planned.push(app);
@@ -1016,7 +1202,7 @@ impl<R: Runtime> Engine<R> {
             image: Some(app.image.clone()),
             command: app.extra.command.clone().map(berth_spec::Command::Exec),
             port: app.port,
-            host_port: app.host_port,
+            host_port: app.host_port.filter(|_| app.extra.fixed_port),
             env: app
                 .env
                 .iter()
@@ -1101,7 +1287,8 @@ impl<R: Runtime> Engine<R> {
         .job
     }
 
-    /// Runs tasks one after another. After a failed task, later deploys are skipped.
+    /// Runs tasks one after another. After a failed task, later deploys are skipped and their
+    /// apps go back to the release that runs.
     fn spawn_chain(self: &Arc<Self>, tasks: Vec<Task>, busy: Option<Busy>) -> Vec<JobRef> {
         let planned: Vec<(u64, Task)> = tasks
             .into_iter()
@@ -1125,10 +1312,18 @@ impl<R: Runtime> Engine<R> {
                 if let (
                     Some(f),
                     Task::App {
-                        action: "deploy", ..
+                        action: "deploy",
+                        name,
                     },
                 ) = (&failed, &task)
                 {
+                    let lock = engine.lock_for(name);
+                    let _guard = lock.lock().await;
+                    if let Ok(Some(app)) = engine.store.get(name)
+                        && let Err(e) = engine.revert(&app)
+                    {
+                        eprintln!("berthd: revert {name}: {e}");
+                    }
                     engine.finish(id, Err(format!("skipped because {f} failed")));
                     continue;
                 }
@@ -1207,7 +1402,15 @@ impl<R: Runtime> Engine<R> {
                 return self.check(job, &app, &c.id).await;
             }
         }
-        self.reconcile_app(&app, job).await
+        let ran = self.reconcile_app(&app, job).await?;
+        if ran.desired == Desired::Running {
+            let image = ran.extra.pin.as_ref().unwrap_or(&ran.image);
+            let id = self.runtime.image_id(image).await.ok().flatten();
+            self.store
+                .record_release(&ran, id.as_deref())
+                .map_err(|e| format!("database: {e}"))?;
+        }
+        Ok(())
     }
 
     async fn containers_of(&self, name: &str) -> Result<Vec<ContainerInfo>, String> {
@@ -1327,7 +1530,163 @@ impl<R: Runtime> Engine<R> {
             .collect()
     }
 
-    async fn reconcile_app(&self, app: &App, job: Option<u64>) -> Result<(), String> {
+    async fn prepare_image(&self, app: &App, job: Option<u64>) -> Result<(), String> {
+        let local = app
+            .extra
+            .pin
+            .as_ref()
+            .or(app.extra.built.then_some(&app.image));
+        if let Some(image) = local {
+            self.step(job, "image", short_image(image));
+            let found = self.runtime.image_id(image).await;
+            if found.map_err(|e| e.to_string())?.is_none() {
+                return Err(if app.extra.built {
+                    "the image built for this app is gone; run berth up again".into()
+                } else {
+                    format!(
+                        "the image this release ran is gone from this machine; deploy {} again",
+                        app.image
+                    )
+                });
+            }
+        } else {
+            self.step(job, "pull", &app.image);
+            self.runtime
+                .pull(&app.image)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        self.step_ok(job);
+        Ok(())
+    }
+
+    async fn launch(&self, spec: &ContainerSpec, job: Option<u64>) -> Result<String, String> {
+        if let Some(net) = &spec.network {
+            self.runtime
+                .ensure_network(&net.name)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        self.step(job, "create", &spec.name);
+        let id = self.runtime.create(spec).await.map_err(|e| e.to_string())?;
+        self.step_ok(job);
+        let target = spec
+            .port
+            .as_ref()
+            .map(|p| format!("{}:{}", p.host_ip, p.host))
+            .unwrap_or_else(|| spec.name.clone());
+        self.step(job, "start", &target);
+        self.runtime.start(&id).await.map_err(|e| e.to_string())?;
+        self.step_ok(job);
+        Ok(id)
+    }
+
+    /// Whether old and new container may run at once. Two containers must not write to one
+    /// volume or listen on one host port, and without the proxy callers know the port itself.
+    /// An app without a port may be a worker that must not run twice.
+    fn can_overlap(&self, app: &App) -> bool {
+        app.port.is_some()
+            && app.extra.volumes.is_empty()
+            && !app.extra.fixed_port
+            && (app.host_port.is_none() || self.edge_port().is_some())
+    }
+
+    /// Replaces the running container `old`. If the new one fails its checks, `old` runs on.
+    async fn replace(
+        &self,
+        app: &App,
+        old: &ContainerInfo,
+        others: &[&ContainerInfo],
+        job: Option<u64>,
+    ) -> Result<App, String> {
+        self.prepare_image(app, job).await?;
+        let secrets = self.secret_env(app)?;
+        for c in others {
+            self.runtime
+                .remove(&c.id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let overlap = self.can_overlap(app);
+        let mut next = app.clone();
+        let moved = match app.host_port.filter(|_| overlap) {
+            Some(from) => {
+                let to = self
+                    .new_port(&app.name, Some(from))
+                    .map_err(|e| e.to_string())?;
+                next.host_port = Some(to.port);
+                Some((from, to))
+            }
+            None => None,
+        };
+        let mut spec = spec_for(&next, &self.revs(app));
+        spec.env.extend(secrets);
+        spec.name = next_container_name(&app.name);
+
+        if !overlap {
+            self.step(job, "stop", &old.name);
+            self.runtime
+                .stop(&old.id)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.step_ok(job);
+        }
+        let ready = async {
+            let id = self.launch(&spec, job).await?;
+            self.check(job, &next, &id).await?;
+            if let Some((from, to)) = &moved {
+                self.store
+                    .move_host_port(&app.name, *from, to.port)
+                    .map_err(|e| format!("database: {e}"))?;
+            }
+            Ok::<_, String>(id)
+        }
+        .await;
+        let id = match ready {
+            Ok(id) => id,
+            Err(e) => {
+                self.step_failed(job);
+                if let Ok(list) = self.containers_of(&app.name).await {
+                    for c in list.iter().filter(|c| c.id != old.id) {
+                        let _ = self.runtime.remove(&c.id).await;
+                    }
+                }
+                if !overlap {
+                    self.step(job, "start", "the version before");
+                    self.runtime.start(&old.id).await.map_err(|s| {
+                        format!("{e}\nthe version before did not start either: {s}")
+                    })?;
+                    self.step_ok(job);
+                }
+                return Err(e);
+            }
+        };
+
+        if overlap {
+            self.emit(Event::Apps);
+            self.step(job, "switch", "requests go to the new container");
+            // Requests that were on their way to the old container get their answer.
+            tokio::time::sleep(self.settle).await;
+            self.step_ok(job);
+        }
+        self.step(job, "remove", "the version before");
+        // The new container serves by now, so the reconciler can finish what fails here.
+        let tidy = async {
+            if overlap {
+                self.runtime.stop(&old.id).await?;
+            }
+            self.runtime.remove(&old.id).await?;
+            self.runtime.rename(&id, &container_name(&app.name)).await
+        };
+        if let Err(e) = tidy.await {
+            eprintln!("berthd: clean up after deploying {}: {e}", app.name);
+        }
+        self.step_ok(job);
+        Ok(next)
+    }
+
+    /// Returns the app as it runs now; a deploy may have moved it to another host port.
+    async fn reconcile_app(&self, app: &App, job: Option<u64>) -> Result<App, String> {
         let containers = self.containers_of(&app.name).await?;
         match app.desired {
             Desired::Stopped => {
@@ -1336,7 +1695,7 @@ impl<R: Runtime> Engine<R> {
                     self.runtime.stop(&c.id).await.map_err(|e| e.to_string())?;
                     self.step_ok(job);
                 }
-                Ok(())
+                Ok(app.clone())
             }
             Desired::Running => {
                 let mut spec = spec_for(app, &self.revs(app));
@@ -1350,41 +1709,59 @@ impl<R: Runtime> Engine<R> {
                             .map_err(|e| e.to_string())?;
                         self.step_ok(job);
                     }
+                    if current.name != spec.name {
+                        self.runtime
+                            .rename(&current.id, &spec.name)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
                     if !is_up(current) {
-                        self.step(job, "start", &current.name);
+                        self.step(job, "start", &spec.name);
                         self.runtime
                             .start(&current.id)
                             .await
                             .map_err(|e| e.to_string())?;
                         self.step_ok(job);
                         if job.is_some() {
-                            return self.check(job, app, &current.id).await;
+                            self.check(job, app, &current.id).await?;
                         }
                     } else if job.is_some() {
-                        return self.health(job, app, &current.id).await;
+                        self.health(job, app, &current.id).await?;
                     }
-                    return Ok(());
+                    return Ok(app.clone());
                 }
 
-                if app.extra.built {
-                    self.step(job, "image", short_image(&app.image));
-                    match self.runtime.image_id(&app.image).await {
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            return Err(
-                                "the image built for this app is gone; run berth up again".into()
-                            );
-                        }
-                        Err(e) => return Err(e.to_string()),
+                let running = |c: &&ContainerInfo| c.state == ContainerState::Running;
+                let old = containers
+                    .iter()
+                    .filter(running)
+                    .find(|c| c.name == spec.name)
+                    .or_else(|| containers.iter().find(running));
+                if let Some(old) = old {
+                    let held = self.held.lock().unwrap().get(&app.name).cloned();
+                    if job.is_none() && held.is_some_and(|(h, at)| h == hash && at.elapsed() < HOLD)
+                    {
+                        return Ok(app.clone());
                     }
-                } else {
-                    self.step(job, "pull", &app.image);
-                    self.runtime
-                        .pull(&app.image)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let others: Vec<_> = containers.iter().filter(|c| c.id != old.id).collect();
+                    let result = self.replace(app, old, &others, job).await;
+                    let Err(e) = result else { return result };
+                    self.held
+                        .lock()
+                        .unwrap()
+                        .insert(app.name.clone(), (hash, Instant::now()));
+                    if let Err(r) = self.revert(app) {
+                        eprintln!("berthd: revert {}: {r}", app.name);
+                    }
+                    let left = self.containers_of(&app.name).await.unwrap_or_default();
+                    return Err(if left.iter().any(is_up) {
+                        format!("{e}\nthe version before keeps running")
+                    } else {
+                        e
+                    });
                 }
-                self.step_ok(job);
+
+                self.prepare_image(app, job).await?;
                 spec.env.extend(self.secret_env(app)?);
                 for old in &containers {
                     self.step(job, "remove", &old.name);
@@ -1394,31 +1771,11 @@ impl<R: Runtime> Engine<R> {
                         .map_err(|e| e.to_string())?;
                     self.step_ok(job);
                 }
-                if let Some(net) = &spec.network {
-                    self.runtime
-                        .ensure_network(&net.name)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                self.step(job, "create", &spec.name);
-                let id = self
-                    .runtime
-                    .create(&spec)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                self.step_ok(job);
-                let target = spec
-                    .port
-                    .as_ref()
-                    .map(|p| format!("{}:{}", p.host_ip, p.host))
-                    .unwrap_or_else(|| spec.name.clone());
-                self.step(job, "start", &target);
-                self.runtime.start(&id).await.map_err(|e| e.to_string())?;
-                self.step_ok(job);
+                let id = self.launch(&spec, job).await?;
                 if job.is_some() {
-                    return self.check(job, app, &id).await;
+                    self.check(job, app, &id).await?;
                 }
-                Ok(())
+                Ok(app.clone())
             }
         }
     }
@@ -1660,6 +2017,10 @@ mod tests {
         removed_volumes: Mutex<Vec<String>>,
         seen_volumes: Mutex<BTreeSet<String>>,
         next: AtomicU64,
+        /// Images whose containers exit at once.
+        broken: Mutex<BTreeSet<String>>,
+        /// What happened, like `start c1`.
+        log: Mutex<Vec<String>>,
     }
 
     impl Runtime for Fake {
@@ -1704,15 +2065,34 @@ mod tests {
             Ok(id)
         }
         async fn start(&self, id: &str) -> berth_runtime::Result<()> {
-            self.set(id, ContainerState::Running);
+            self.note("start", id);
+            let image = self.snapshot().into_iter().find(|(c, _)| c.id == id);
+            let broken = image.is_some_and(|(_, s)| self.broken.lock().unwrap().contains(&s.image));
+            self.set(
+                id,
+                if broken {
+                    ContainerState::Exited
+                } else {
+                    ContainerState::Running
+                },
+            );
             Ok(())
         }
         async fn stop(&self, id: &str) -> berth_runtime::Result<()> {
+            self.note("stop", id);
             self.set(id, ContainerState::Exited);
             Ok(())
         }
         async fn remove(&self, id: &str) -> berth_runtime::Result<()> {
             self.containers.lock().unwrap().retain(|(c, _)| c.id != id);
+            Ok(())
+        }
+        async fn rename(&self, id: &str, name: &str) -> berth_runtime::Result<()> {
+            let mut all = self.containers.lock().unwrap();
+            assert!(!all.iter().any(|(c, _)| c.name == name), "{name} is taken");
+            for (c, _) in all.iter_mut().filter(|(c, _)| c.id == id) {
+                c.name = name.into();
+            }
             Ok(())
         }
         fn logs(&self, _id: &str, _follow: bool, _tail: usize) -> LogStreamBox {
@@ -1769,6 +2149,9 @@ mod tests {
     }
 
     impl Fake {
+        fn note(&self, what: &str, id: &str) {
+            self.log.lock().unwrap().push(format!("{what} {id}"));
+        }
         fn set(&self, id: &str, state: ContainerState) {
             for (c, _) in self.containers.lock().unwrap().iter_mut() {
                 if c.id == id {
@@ -1944,6 +2327,173 @@ services:
         let all = e.runtime.snapshot();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].1.env, vec![("MODE".to_string(), "x".to_string())]);
+    }
+
+    async fn deploy(e: &Arc<Engine<Fake>>, image: &str) -> Job {
+        let (_, id) = e.apply(input("web", image)).unwrap();
+        wait(e, id).await
+    }
+
+    fn stored(e: &Engine<Fake>) -> App {
+        e.store.get("web").unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn with_the_proxy_the_new_container_runs_before_the_old_one_stops() {
+        let e = engine();
+        e.set_edge_port(7080);
+        deploy(&e, "app:1").await;
+        let before = stored(&e).host_port;
+        let job = deploy(&e, "app:2").await;
+        assert_eq!(job.state, RunState::Ok, "{:?}", job.error);
+        assert_eq!(
+            *e.runtime.log.lock().unwrap(),
+            ["start c0", "start c1", "stop c0"]
+        );
+        let all = e.runtime.snapshot();
+        assert_eq!((all.len(), all[0].0.name.as_str()), (1, "berth-web"));
+        let after = stored(&e).host_port;
+        assert_ne!(before, after);
+        assert_eq!(all[0].1.port.as_ref().map(|p| p.host), after);
+        assert!(e.new_ports.lock().unwrap().is_empty());
+        e.reconcile_all().await.unwrap();
+        assert_eq!(e.runtime.snapshot()[0].0.id, "c1", "it is what berth wants");
+    }
+
+    #[tokio::test]
+    async fn a_fixed_port_or_a_volume_stops_the_old_container_first() {
+        let e = engine();
+        e.set_edge_port(7080);
+        let free = e.pick_host_port("", &BTreeSet::new()).unwrap();
+        for image in ["app:1", "app:2"] {
+            let mut i = input("web", image);
+            i.host_port = Some(free);
+            let (_, id) = e.apply(i).unwrap();
+            assert_eq!(wait(&e, id).await.state, RunState::Ok);
+        }
+        assert_eq!(
+            *e.runtime.log.lock().unwrap(),
+            ["start c0", "stop c0", "start c1"]
+        );
+        assert_eq!(stored(&e).host_port, Some(free));
+        let mut app = stored(&e);
+        app.extra.fixed_port = false;
+        assert!(e.can_overlap(&app));
+        app.extra.volumes.insert("data".into(), "/data".into());
+        assert!(!e.can_overlap(&app));
+    }
+
+    #[tokio::test]
+    async fn a_failed_deploy_leaves_the_old_version_running() {
+        for edge in [0, 7080] {
+            let e = engine();
+            e.set_edge_port(edge);
+            deploy(&e, "app:1").await;
+            let before = stored(&e);
+            e.runtime.broken.lock().unwrap().insert("app:bad".into());
+            let job = deploy(&e, "app:bad").await;
+            assert_eq!(job.state, RunState::Failed);
+            assert!(
+                job.error
+                    .unwrap()
+                    .contains("the version before keeps running")
+            );
+            assert!(job.steps.iter().any(|s| s.state == RunState::Failed));
+            let now = stored(&e);
+            assert_eq!((now.image, now.host_port), (before.image, before.host_port));
+            e.reconcile_all().await.unwrap();
+            let all = e.runtime.snapshot();
+            assert_eq!((all.len(), all[0].0.id.as_str()), (1, "c0"));
+            assert_eq!(all[0].0.state, ContainerState::Running);
+            assert_eq!(e.releases("web").unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_service_leaves_the_whole_project_as_it_was() {
+        let e = engine();
+        let file = |a: &str, b: &str| ProjectInput {
+            file: format!(
+                "schema: 1\nname: duo\nservices:\n  a:\n    image: {a}\n  b:\n    image: {b}\n    depends_on: [a]\n"
+            ),
+            builds: BTreeMap::new(),
+        };
+        let (_, jobs) = e.apply_project("duo", file("a:1", "b:1"), "t").unwrap();
+        wait_all(&e, &jobs).await;
+        e.runtime.broken.lock().unwrap().insert("a:2".into());
+        let (_, jobs) = e.apply_project("duo", file("a:2", "b:2"), "t").unwrap();
+        for j in wait_all(&e, &jobs).await {
+            assert_eq!(j.state, RunState::Failed);
+        }
+        e.reconcile_all().await.unwrap();
+        let mut images: Vec<_> = e
+            .runtime
+            .snapshot()
+            .into_iter()
+            .map(|c| c.0.image)
+            .collect();
+        images.sort();
+        assert_eq!(images, ["a:1", "b:1"]);
+    }
+
+    #[tokio::test]
+    async fn rollback_goes_to_the_version_before_and_back() {
+        let e = engine();
+        e.set_edge_port(7080);
+        assert!(matches!(
+            e.rollback("web", None),
+            Err(EngineError::NotFound(_))
+        ));
+        for image in ["app:1", "app:2", "app:3"] {
+            e.runtime.images.lock().unwrap().insert(image.into());
+            deploy(&e, image).await;
+        }
+        let back = async |to: Option<i64>| {
+            let (n, id) = e.rollback("web", to).unwrap();
+            let job = wait(&e, id).await;
+            assert_eq!(job.state, RunState::Ok, "{:?}", job.error);
+            (n, stored(&e).image)
+        };
+        assert_eq!(back(None).await, (2, "app:2".into()));
+        assert_eq!(back(None).await, (3, "app:3".into()));
+        assert_eq!(back(Some(1)).await, (1, "app:1".into()));
+        let live: Vec<_> = e.releases("web").unwrap().iter().map(|r| r.live).collect();
+        assert_eq!(live, [false, false, true]);
+        assert_eq!(
+            e.runtime.pulls.lock().unwrap().len(),
+            3,
+            "a rollback pulls nothing"
+        );
+        assert!(matches!(
+            e.rollback("web", Some(1)),
+            Err(EngineError::Conflict(_))
+        ));
+        assert!(matches!(
+            e.rollback("web", Some(9)),
+            Err(EngineError::NotFound(_))
+        ));
+
+        e.runtime.images.lock().unwrap().remove("app:2");
+        let (_, id) = e.rollback("web", Some(2)).unwrap();
+        let error = wait(&e, id).await.error.unwrap();
+        assert!(error.contains("is gone from this machine"), "{error}");
+        assert_eq!(stored(&e).image, "app:1");
+    }
+
+    #[tokio::test]
+    async fn the_reconciler_tries_a_failing_version_once() {
+        let e = engine();
+        deploy(&e, "app:1").await;
+        let mut app = stored(&e);
+        app.image = "app:bad".into();
+        e.runtime.broken.lock().unwrap().insert("app:bad".into());
+        for _ in 0..2 {
+            // As after a changed secret: the app differs from its container, and no job runs.
+            e.store.upsert(&app).unwrap();
+            e.reconcile_all().await.unwrap();
+        }
+        assert_eq!(e.runtime.pulls.lock().unwrap().len(), 2);
+        assert_eq!(e.runtime.snapshot()[0].0.state, ContainerState::Running);
     }
 
     #[tokio::test]

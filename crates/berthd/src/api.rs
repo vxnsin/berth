@@ -71,6 +71,8 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/apps/{name}", get(get_app).delete(delete_app))
         .route("/api/apps/{name}/logs", get(logs))
         .route("/api/apps/{name}/export", get(export_app))
+        .route("/api/apps/{name}/releases", get(releases))
+        .route("/api/apps/{name}/rollback", post(rollback))
         .route("/api/apps/{name}/{action}", post(action))
         .route("/api/lan", get(lan).put(set_lan))
         .route("/api/domains", get(domains))
@@ -297,6 +299,41 @@ async fn action(
     Ok((
         StatusCode::ACCEPTED,
         Json(Accepted::<()> { job, app: None }),
+    )
+        .into_response())
+}
+
+async fn releases(
+    State(ctx): S,
+    p: Principal,
+    Path(name): Path<String>,
+) -> Result<Response, Failure> {
+    p.require(Perm::Read)?;
+    Ok(Json(ctx.engine.releases(&name)?).into_response())
+}
+
+#[derive(Deserialize)]
+struct Rollback {
+    to: Option<i64>,
+}
+
+async fn rollback(
+    State(ctx): S,
+    p: Principal,
+    Path(name): Path<String>,
+    body: Option<Json<Rollback>>,
+) -> Result<Response, Failure> {
+    p.require(Perm::Deploy)?;
+    let (release, job) = ctx.engine.rollback(&name, body.and_then(|b| b.to))?;
+    p.audit(
+        &ctx.store,
+        "app.rollback",
+        &name,
+        &format!("release {release}, job {job}"),
+    );
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "job": job, "release": release })),
     )
         .into_response())
 }
