@@ -133,6 +133,13 @@ impl Store {
         Self::init(Connection::open_in_memory().unwrap()).unwrap()
     }
 
+    /// A consistent copy while berthd keeps writing.
+    pub fn copy_to(&self, path: &Path) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("VACUUM INTO ?1", [path.to_string_lossy()])?;
+        Ok(())
+    }
+
     fn init(conn: Connection) -> rusqlite::Result<Store> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;

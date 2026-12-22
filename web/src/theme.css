@@ -111,6 +111,7 @@ b { color: #fff; font-weight: 700; }
 #bar .logo { text-decoration: none; }
 .wrap { white-space: normal; overflow-wrap: anywhere; }
 .pad { padding: 14px 16px; }
+.notes { margin: 0 0 14px; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .pad0 { margin: -10px 0 14px; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-bottom: 18px; }
 .box { margin-bottom: 18px; }

@@ -9,16 +9,13 @@ use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, StatusCode, header};
 use berth_runtime::Runtime;
 use berth_spec::valid_domain;
-use hyper_rustls::HttpsConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::engine::{Engine, Event};
+use crate::http::{self, Http, causes};
 use crate::store::Store;
 use crate::vault::Vault;
 
@@ -140,8 +137,6 @@ impl From<ApiError> for String {
         e.message
     }
 }
-
-type Http = Client<HttpsConnector<HttpConnector>, Body>;
 
 struct Vercel {
     http: Http,
@@ -310,14 +305,6 @@ impl Vercel {
             _ => Ok(()),
         }
     }
-}
-
-fn causes(e: &dyn std::error::Error) -> String {
-    let mut last = e;
-    while let Some(c) = last.source() {
-        last = c;
-    }
-    last.to_string()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -491,16 +478,10 @@ impl Dns {
     }
 
     fn at(store: Store, vault: Vault, base: String) -> Result<Arc<Dns>, String> {
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_provider_and_platform_verifier(crate::certs::provider())
-            .map_err(|e| e.to_string())?
-            .https_or_http()
-            .enable_http1()
-            .build();
         Ok(Arc::new(Dns {
             store,
             vault,
-            http: Client::builder(TokioExecutor::new()).build(https),
+            http: http::client()?,
             base,
             zones: Mutex::default(),
             hosts: Mutex::default(),

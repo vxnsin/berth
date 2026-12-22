@@ -23,13 +23,15 @@ mod crypto;
 mod dns;
 mod edge;
 mod engine;
+mod http;
 mod lan;
 mod projects_api;
 mod releases;
 mod store;
+mod update;
 mod vault;
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("BERTH_VERSION");
 pub const TARGET: &str = env!("BERTH_TARGET");
 const DEFAULT_LISTEN: &str = "127.0.0.1:7070";
 /// Port 80 needs root on Linux and is often taken, so there is a second choice.
@@ -72,11 +74,34 @@ async fn main() -> ExitCode {
         Command::Run(o) => *o,
         Command::Exit(code) => return code,
     };
-
+    update::wait_for_exit();
     if let Err(e) = std::fs::create_dir_all(&opts.data_dir) {
         eprintln!("berthd: cannot create {}: {e}", opts.data_dir.display());
         return ExitCode::FAILURE;
     }
+    let place = match update::Place::new(&opts.data_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("berthd: cannot find my own program: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if place.starting() {
+        return update::restart(&place);
+    }
+    // A panic must bring the old version back as well.
+    let code = tokio::spawn(run(opts, place.clone()))
+        .await
+        .unwrap_or(ExitCode::FAILURE);
+    let undone =
+        code == ExitCode::FAILURE && place.give_up("the new version stopped while starting");
+    if undone || update::restart_wanted() {
+        return update::restart(&place);
+    }
+    code
+}
+
+async fn run(opts: Options, place: update::Place) -> ExitCode {
     let db = opts.data_dir.join("berth.db");
     let store = match store::Store::open(&db) {
         Ok(s) => s,
@@ -108,6 +133,13 @@ async fn main() -> ExitCode {
         }
     };
     certs.set_dns(dns.clone());
+    let updater = match update::Updater::new(place, store.clone()) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("berthd: cannot set up HTTPS requests: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let engine = Arc::new(engine::Engine::new(Docker::connect(), store.clone(), vault));
     engine.set_certs(certs.clone());
     tokio::spawn(dns.clone().run(engine.clone()));
@@ -156,6 +188,7 @@ async fn main() -> ExitCode {
         store,
         certs: certs.clone(),
         dns,
+        updater: updater.clone(),
         lan: lan.clone(),
         throttle: auth::Throttle::default(),
     });
@@ -251,8 +284,13 @@ async fn main() -> ExitCode {
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move { stopped.notified().await });
+    updater.settled();
+    tokio::spawn(updater.clone().run());
     let signal = async {
-        stop_signal().await;
+        tokio::select! {
+            () = stop_signal() => {}
+            () = updater.restart.notified() => {}
+        }
         stopping.notify_one();
         // Open dashboards keep an event stream that never ends by itself.
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -356,6 +394,7 @@ fn usage() -> String {
          --edge-tls <addr>  address for HTTPS, default port 443 next to --edge (env BERTH_EDGE_TLS)\n  \
          --acme-directory <url>  another ACME CA (env BERTH_ACME_DIRECTORY)\n  \
          --acme-ca-root <pem>    root certificate of a private CA (env BERTH_ACME_CA_ROOT)\n  \
+         --check <file>    try whether this berthd can use a copy of its database\n  \
          --data <dir>      where berthd keeps its database (env BERTH_DATA)\n",
         DEFAULT_EDGE[0], DEFAULT_EDGE[1]
     )
@@ -379,6 +418,20 @@ fn parse_args(args: Vec<String>) -> Command {
             "-h" | "--help" => {
                 print!("{}", usage());
                 return Command::Exit(ExitCode::SUCCESS);
+            }
+            "--check" => {
+                let opened = it.next().map(|f| store::Store::open(f.as_ref()));
+                return Command::Exit(match opened {
+                    Some(Ok(_)) => ExitCode::SUCCESS,
+                    Some(Err(e)) => {
+                        eprintln!("berthd: {e}");
+                        ExitCode::FAILURE
+                    }
+                    None => {
+                        eprintln!("berthd: --check needs a file");
+                        ExitCode::from(2)
+                    }
+                });
             }
             "--listen" | "--data" | "--edge" | "--edge-tls" | "--acme-email"
             | "--acme-directory" | "--acme-ca-root" => {

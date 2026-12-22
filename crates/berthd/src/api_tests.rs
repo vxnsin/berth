@@ -37,6 +37,7 @@ fn app_from(peer: [u8; 4]) -> Router {
         data_dir: "data".into(),
         certs: crate::certs::tests::open(&store, &crate::vault::Vault::ephemeral()),
         dns: crate::dns::tests::open(&store),
+        updater: crate::update::tests::open(&store),
         lan: crate::lan::Lan::open(store.clone()).unwrap(),
         store,
         throttle: Default::default(),
@@ -319,6 +320,8 @@ async fn roles_limit_what_people_can_do() {
     let (status, dns, _) = call(&app, "GET", "/api/dns", None, Auth::Cookie(&developer)).await;
     assert_eq!((status, &dns["connected"]), (StatusCode::OK, &json!(false)));
     for (method, path, body) in [
+        ("POST", "/api/update", json!({ "version": "9.0.0" })),
+        ("POST", "/api/update/check", json!({})),
         ("PUT", "/api/dns/vercel", json!({ "token": "x" })),
         ("DELETE", "/api/dns/vercel", json!({})),
         (

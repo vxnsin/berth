@@ -18,9 +18,10 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::auth::{MaybePrincipal, Perm, Principal, Throttle};
 use crate::certs::Certs;
 use crate::dns::{Dns, DnsView};
-use crate::engine::{AppInput, Engine, EngineError, Event};
+use crate::engine::{AppInput, Engine, EngineError, Event, RunState};
 use crate::lan::{Lan, LanView};
 use crate::store::{Desired, Store};
+use crate::update::{UpdateView, Updater};
 
 pub struct Ctx {
     pub engine: Arc<Engine<Docker>>,
@@ -29,6 +30,7 @@ pub struct Ctx {
     pub store: Store,
     pub certs: Arc<Certs>,
     pub dns: Arc<Dns>,
+    pub updater: Arc<Updater>,
     pub lan: Arc<Lan>,
     pub throttle: Throttle,
 }
@@ -81,6 +83,8 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/domains/{domain}/retry", post(retry_domain))
         .route("/api/domains/{domain}/replace", post(replace_record))
         .route("/api/dns", get(dns))
+        .route("/api/update", get(update).post(start_update))
+        .route("/api/update/check", post(check_update))
         .route("/api/dns/vercel", put(connect_dns).delete(disconnect_dns))
         .route("/api/dns/address", put(set_dns_address))
         .route("/api/dns/zones/{zone}", put(set_dns_zone))
@@ -223,6 +227,42 @@ fn bad(e: String) -> Failure {
 async fn dns(State(ctx): S, p: Principal) -> Result<Json<DnsView>, Failure> {
     p.require(Perm::Read)?;
     Ok(Json(ctx.dns.view()?))
+}
+
+async fn update(State(ctx): S, p: Principal) -> Result<Json<UpdateView>, Failure> {
+    p.require(Perm::Read)?;
+    Ok(Json(ctx.updater.view()))
+}
+
+async fn check_update(State(ctx): S, p: Principal) -> Result<Json<UpdateView>, Failure> {
+    p.require(Perm::Admin)?;
+    ctx.updater
+        .check()
+        .await
+        .map_err(|e| Failure(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(ctx.updater.view()))
+}
+
+#[derive(Deserialize)]
+struct UpdateInput {
+    version: String,
+}
+
+async fn start_update(
+    State(ctx): S,
+    p: Principal,
+    body: Input<UpdateInput>,
+) -> Result<(StatusCode, Json<UpdateView>), Failure> {
+    p.require(Perm::Admin)?;
+    let version = input(body)?.version;
+    let conflict = |e: String| Failure(StatusCode::CONFLICT, e);
+    let busy = |s: &RunState| matches!(s, RunState::Queued | RunState::Running);
+    if ctx.engine.jobs().iter().any(|j| busy(&j.state)) {
+        return Err(conflict("wait until the running jobs are done".into()));
+    }
+    ctx.updater.start(&version).map_err(conflict)?;
+    p.audit(&ctx.store, "berth.update", &version, crate::VERSION);
+    Ok((StatusCode::ACCEPTED, Json(ctx.updater.view())))
 }
 
 #[derive(Deserialize)]

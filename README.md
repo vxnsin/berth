@@ -68,7 +68,7 @@ web                  running     traefik/whoami                 http://web.local
 | log | `journalctl -u berthd` | `~/Library/Logs/berthd.log` | `%LOCALAPPDATA%\berth\berthd.log` |
 | Docker | installs your distribution's package if it is missing | install Docker Desktop, OrbStack or Colima yourself | install Docker Desktop yourself |
 
-It checks the SHA-256 checksum of what it downloads and changes nothing when that is wrong. Run it again to update; settings, data and containers stay. On a Raspberry Pi whose memory limits are off it adds `cgroup_enable=memory` to `cmdline.txt`, keeps a copy of the file and asks for a reboot. On Linux without systemd it installs the programs and leaves starting `berthd` to you.
+It checks the SHA-256 checksum of what it downloads and changes nothing when that is wrong. Running it again updates berth as well; settings, data and containers stay. On a Raspberry Pi whose memory limits are off it adds `cgroup_enable=memory` to `cmdline.txt`, keeps a copy of the file and asks for a reboot. On Linux without systemd it installs the programs and leaves starting `berthd` to you.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vxnsin/berth/main/install/install.sh | sh -s -- --uninstall
@@ -81,6 +81,26 @@ curl -fsSL https://raw.githubusercontent.com/vxnsin/berth/main/install/install.s
 Uninstalling keeps the data and the containers. `--purge` (`-Purge`) deletes the data too. `--version v0.1.0` installs that release, `--no-docker` leaves Docker alone and `--no-service` only copies the programs.
 
 Every archive carries a build attestation from GitHub: `gh attestation verify berth-x86_64-unknown-linux-musl.tar.gz --repo vxnsin/berth` shows that this repository's workflow built it.
+
+### Keep berth up to date
+
+When there is a newer release, the dashboard's overview shows it with its notes and a button to install it. The command line does the same:
+
+```console
+$ berth update
+  berth 0.3.0 is out, this is 0.2.0
+  https://github.com/vxnsin/berth/releases/tag/v0.3.0
+
+  downloading
+  unpacking
+  trying the new version
+  restarting
+  berth 0.3.0 runs
+```
+
+`berth update --check` only shows the release. berthd checks the SHA-256 checksum, tries the new version on a copy of its database, swaps the programs and restarts. Containers keep running; the proxy and the dashboard are away for a moment. If the new version stops while starting, the programs and the database from before come back, and `berth update` and the dashboard say why. Updating needs an admin.
+
+berthd asks GitHub once a day whether there is a new release. `BERTH_UPDATE_CHECK=off` turns that off, and `berth update` still works. Version 0.1.0 has no updater, so run the setup command once to get past it.
 
 ## How apps run
 
@@ -247,7 +267,7 @@ The dashboard keeps you signed in with an `HttpOnly`, `SameSite=Strict` cookie t
 
 The CLI and scripts use API tokens. A token has scopes (`read`, `deploy`, `delete`, `admin`) and an optional expiry. It can never do more than its owner's role allows, and a token can only create tokens with its own scopes or fewer. `berth login` creates one for this machine and saves it in `~/.config/berth/cli.json` (`%APPDATA%\berth` on Windows, `~/Library/Application Support/berth` on macOS). berthd only stores a SHA-256 of each token, session and invite.
 
-The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and `down`, start and stop, deletes, secret changes, DNS settings, role changes, invites and tokens, with who did it, how (dashboard or which token) and from which address.
+The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and `down`, start and stop, deletes, secret changes, DNS settings, updates of berth, role changes, invites and tokens, with who did it, how (dashboard or which token) and from which address.
 
 ## Commands
 
@@ -268,6 +288,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth lan` | whether the local network reaches the dashboard and apps. `on` opens it (`--name <name>` for another name than berth.local), `off` closes it |
 | `berth domains` | domains with their app, certificate and what they resolve to. `retry <domain>` does not wait for the next attempt after a failure |
 | `berth dns` | the Vercel account and its domains. `connect [--team <t>]` asks for the token or takes `BERTH_VERCEL_TOKEN`, `address <ip or host>`, `auto <zone> on` or `off`, `replace <domain>`, `disconnect` (admins) |
+| `berth update` | install the newest release of berth on this harbor, `--check` only shows it (admins) |
 | `berth start`, `stop`, `restart <name>` | change whether an app runs |
 | `berth releases <name>` | the last ten versions that ran, when, and what changed |
 | `berth rollback <name> [--to <n>]` | go back to the version before, or to release `n` |
@@ -301,6 +322,7 @@ berthd --listen 127.0.0.1:7070 --edge 127.0.0.1:80 --data /path/to/data
 | `--acme-directory <url>` | `BERTH_ACME_DIRECTORY` | Let's Encrypt; any CA that speaks ACME with HTTP-01 works |
 | `--acme-ca-root <file>` | `BERTH_ACME_CA_ROOT` | system roots; PEM file for a private CA |
 | `--data <dir>` | `BERTH_DATA` | `~/.local/share/berth`, `~/Library/Application Support/berth` on macOS, `%LOCALAPPDATA%\berth` on Windows |
+| | `BERTH_UPDATE_CHECK` | `off` stops the daily look for a new release |
 
 The data directory holds `berth.db` and `secrets.key`, the key that encrypts secrets and the private keys of certificates (ChaCha20-Poly1305). Back them up together: neither can be read without the key.
 
@@ -334,6 +356,8 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `GET` | `/api/domains` | domains with DNS addresses, certificate state, end date and last error |
 | `POST` | `/api/domains/{domain}/retry` | try again now instead of waiting after a failure |
 | `POST` | `/api/domains/{domain}/replace` | `{"conflict"}`, the text `/api/domains` showed: replace the record that is in the way (admins) |
+| `GET`, `POST` | `/api/update` | the running version, a newer release and the progress of an update; `{"version"}` starts one (admins) |
+| `POST` | `/api/update/check` | ask GitHub for the newest release now (admins) |
 | `GET` | `/api/dns` | the Vercel connection, the address for records and the zones |
 | `PUT`, `DELETE` | `/api/dns/vercel` | `{"token", "team"}` connects an account, `DELETE` forgets it (admins) |
 | `PUT` | `/api/dns/address`, `/api/dns/zones/{zone}` | `{"address"}` and `{"auto": true}` (admins) |

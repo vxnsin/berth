@@ -195,6 +195,8 @@ RestartSec=2
 NoNewPrivileges=yes
 ProtectHome=yes
 ProtectSystem=full
+# berth update replaces the programs here.
+ReadWritePaths=$bin
 PrivateTmp=yes
 
 [Install]

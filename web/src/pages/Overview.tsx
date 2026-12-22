@@ -4,6 +4,7 @@ import { useMe } from "../auth";
 import { Mosaic } from "../Mosaic";
 import { Link } from "../router";
 import { Box, Status, duration } from "../ui";
+import { Update } from "./Update";
 
 function AppRow({ a, child }: { a: App; child?: boolean }) {
   const address = addressOf(a);
@@ -150,6 +151,8 @@ export function Overview() {
           <Mosaic word="berth" tile={9} />
         </div>
       </section>
+
+      <Update admin={can("admin")} />
 
       <div className="grid2">
         <Box title="berthd" className="a-scan">

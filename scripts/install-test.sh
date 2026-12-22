@@ -21,6 +21,10 @@ sh <install/install.sh
 up
 BERTH_PASSWORD=install-test-password berth init --local --email owner@install.test || berth whoami
 berth whoami | grep -q owner || fail "no account after init"
+if [ "$(uname -s)" = Darwin ]; then cli="$data/cli.json"; else cli="$HOME/.config/berth/cli.json"; fi
+token=$(jq -r '.servers[].token' "$cli")
+blocked=$(curl -fsS -H "Authorization: Bearer $token" http://127.0.0.1:7070/api/update | jq -r .blocked)
+[ "$blocked" = null ] || fail "berth cannot update itself: $blocked"
 if [ "$(uname -s)" != Darwin ]; then
   [ "$(sudo stat -c %a "$data")" = 700 ] || fail "$data is open to others"
   berth deploy web --image traefik/whoami --port 80

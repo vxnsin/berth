@@ -180,6 +180,7 @@ version = "0.2.0"
 dependencies = [
  "berth-spec",
  "globset",
+ "libc",
  "rpassword",
  "serde",
  "serde_json",

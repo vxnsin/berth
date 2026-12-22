@@ -14,10 +14,11 @@ mod context;
 mod dns;
 mod import;
 mod project;
+mod update;
 
 use client::{CallError, Client};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("BERTH_VERSION");
 const TARGET: &str = env!("BERTH_TARGET");
 const DEFAULT_URL: &str = "http://127.0.0.1:7070";
 
@@ -92,6 +93,11 @@ struct Fail(String);
 type Out = Result<(), Fail>;
 
 fn main() -> ExitCode {
+    // `berth ls | head -1` closes the pipe early, and println! would panic.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut url = std::env::var("BERTH_URL").unwrap_or_else(|_| DEFAULT_URL.into());
     if let Some(i) = args.iter().position(|a| a == "--url") {
@@ -136,6 +142,7 @@ fn main() -> ExitCode {
         Some("secrets") => project::secrets(&client, &rest),
         Some("domains") => domains(&client, &rest),
         Some("dns") => dns::dns(&client, &rest),
+        Some("update") => update::update(&client, &rest),
         Some("lan") => lan(&client, &rest),
         Some("deploy") => deploy(&client, &rest),
         Some("ls" | "apps") => list(&client),
@@ -191,6 +198,7 @@ fn usage() -> String {
            users [ls|role|rm]           accounts on this harbor (admins)\n  \
            invite <role> [--days n]     print a one-time sign-up link (admins)\n  \
            audit [--action a] [--actor e]  who did what (admins)\n  \
+           update [--check]             put the newest berth on this harbor (admins)\n  \
            version                      print version and target\n\n\
          berth talks to {DEFAULT_URL} unless --url or BERTH_URL says otherwise.\n\
          BERTH_TOKEN and BERTH_PASSWORD replace the saved token and the password prompt.\n"

@@ -1,0 +1,79 @@
+//! HTTPS requests berthd makes itself.
+
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, Uri, header};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+
+pub type Http = Client<HttpsConnector<HttpConnector>, Body>;
+
+pub fn client() -> Result<Http, String> {
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_provider_and_platform_verifier(crate::certs::provider())
+        .map_err(|e| e.to_string())?
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Ok(Client::builder(TokioExecutor::new()).build(https))
+}
+
+/// The innermost cause, which is the one that says something.
+pub fn causes(e: &dyn std::error::Error) -> String {
+    let mut last = e;
+    while let Some(c) = last.source() {
+        last = c;
+    }
+    last.to_string()
+}
+
+/// Loads a file and follows redirects, but never from HTTPS to HTTP.
+pub async fn get(http: &Http, url: &str, limit: usize, time: Duration) -> Result<Vec<u8>, String> {
+    let load = async {
+        let mut url: Uri = url.parse().map_err(|e| format!("{url}: {e}"))?;
+        for _ in 0..5 {
+            let host = url.host().unwrap_or_default().to_owned();
+            let req = Request::get(url.clone())
+                .header(header::USER_AGENT, "berth")
+                .body(Body::empty())
+                .map_err(|e| e.to_string())?;
+            let res = http
+                .request(req)
+                .await
+                .map_err(|e| format!("{host} is not reachable: {}", causes(&e)))?;
+            let status = res.status();
+            if status.is_redirection() {
+                let to: Uri = res
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|l| l.to_str().ok())
+                    .and_then(|l| l.parse().ok())
+                    .filter(|to: &Uri| to.host().is_some())
+                    .ok_or_else(|| format!("{host} sent a redirect to nowhere"))?;
+                if url.scheme_str() == Some("https") && to.scheme_str() != Some("https") {
+                    return Err(format!("{host} redirects to an unencrypted address"));
+                }
+                url = to;
+                continue;
+            }
+            if status != StatusCode::OK {
+                return Err(format!(
+                    "{host} answered {} for {}",
+                    status.as_u16(),
+                    url.path()
+                ));
+            }
+            return axum::body::to_bytes(Body::new(res.into_body()), limit)
+                .await
+                .map(|b| b.to_vec())
+                .map_err(|e| format!("the download from {host} broke off: {e}"));
+        }
+        Err("too many redirects".to_owned())
+    };
+    tokio::time::timeout(time, load)
+        .await
+        .unwrap_or_else(|_| Err("the download took too long".into()))
+}

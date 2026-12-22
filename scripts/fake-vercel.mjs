@@ -1,9 +1,10 @@
 // A stand-in for Vercel's DNS API, and a name server that serves its records.
-// usage: node scripts/fake-vercel.mjs <http port> <udp port> <zone>...
+// usage: node scripts/fake-vercel.mjs <http port> <dns port> <zone>...
 import dgram from "node:dgram";
 import http from "node:http";
+import net from "node:net";
 
-const [httpPort, udpPort, ...zones] = process.argv.slice(2);
+const [httpPort, dnsPort, ...zones] = process.argv.slice(2);
 const records = zones.flatMap((zone) => [
   { id: `rec_default_${zone}`, zone, name: "", type: "ALIAS", value: "cname.vercel-dns.com", creator: "system" },
   { id: `rec_old_${zone}`, zone, name: "taken", type: "A", value: "192.0.2.1", creator: "someone" },
@@ -43,8 +44,7 @@ http
   .listen(Number(httpPort), "127.0.0.1", () => console.log("fake vercel ready"));
 
 // Every name is this machine, so Pebble can check HTTP-01 as well.
-const dns = dgram.createSocket("udp4");
-dns.on("message", (q, from) => {
+function reply(q) {
   const labels = [];
   let i = 12;
   while (q[i]) {
@@ -71,6 +71,28 @@ dns.on("message", (q, from) => {
     a.writeUInt16BE(d.length, 10);
     return Buffer.concat([a, d]);
   });
-  dns.send(Buffer.concat([head, question, ...answers]), from.port, from.address);
-});
-dns.bind(Number(udpPort), "127.0.0.1");
+  return Buffer.concat([head, question, ...answers]);
+}
+
+const udp = dgram.createSocket("udp4");
+udp.on("message", (q, from) => udp.send(reply(q), from.port, from.address));
+udp.bind(Number(dnsPort), "127.0.0.1");
+
+// Pebble asks over TCP, where every message starts with its length.
+net
+  .createServer((c) => {
+    let buf = Buffer.alloc(0);
+    c.on("error", () => {});
+    c.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2 && buf.length >= 2 + buf.readUInt16BE(0)) {
+        const end = 2 + buf.readUInt16BE(0);
+        const a = reply(buf.subarray(2, end));
+        const size = Buffer.alloc(2);
+        size.writeUInt16BE(a.length);
+        c.write(Buffer.concat([size, a]));
+        buf = buf.subarray(end);
+      }
+    });
+  })
+  .listen(Number(dnsPort), "127.0.0.1");
