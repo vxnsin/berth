@@ -109,8 +109,13 @@ param(
     }
     New-Item -ItemType Directory $data -Force | Out-Null
     $log = Join-Path $data 'berthd.log'
-    # conhost --headless runs a console program without a window.
-    $arguments = "--headless cmd.exe /d /c `"`"$daemon`" > `"$log`" 2>&1`""
+    # conhost --headless runs a console program without a window, but loses nested quotes.
+    $start = Join-Path $bin 'start-berthd.cmd'
+    Set-Content $start -Encoding ascii -Value @(
+        '@if not exist "%LOCALAPPDATA%\berth" mkdir "%LOCALAPPDATA%\berth"'
+        '@"%~dp0berthd.exe" > "%LOCALAPPDATA%\berth\berthd.log" 2>&1'
+    )
+    $arguments = "--headless `"$start`""
     $conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
     if (-not (Test-Path $runKey)) { New-Item $runKey | Out-Null }
     Set-ItemProperty -Path $runKey -Name berthd -Value "`"$conhost`" $arguments"

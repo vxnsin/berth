@@ -1,5 +1,7 @@
 # Installs, updates and removes berth on this machine. For CI: it touches the real system.
 $ErrorActionPreference = 'Stop'
+# User names may hold spaces and signs that cmd.exe treats specially.
+$env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'Ada & Co'
 $data = "$env:LOCALAPPDATA\berth"
 $bin = "$env:LOCALAPPDATA\Programs\berth"
 function Fail($m) { throw "FAIL: $m" }
