@@ -24,9 +24,9 @@ if [ -n "${CI:-}" ]; then
   sed -i 's/"httpPort": *[0-9]*/"httpPort": 18100/' "$BERTH_DATA/pebble/config/pebble-config.json"
   docker run -d --name e2e-pebble --network host -v "$BERTH_DATA/pebble:/test:ro" \
     -e PEBBLE_VA_NOSLEEP=1 "$pebble" -config /test/config/pebble-config.json -dnsserver 127.0.0.1:18053 >/dev/null
-  node scripts/fake-vercel.mjs 18090 18053 zone.test >"$BERTH_DATA/vercel.log" &
+  node scripts/fake-vercel.mjs 18190 18053 zone.test >"$BERTH_DATA/vercel.log" &
   vercel=$!
-  export BERTH_VERCEL_API=http://127.0.0.1:18090
+  export BERTH_VERCEL_API=http://127.0.0.1:18190
   export BERTH_EDGE_TLS=127.0.0.1:18443
   export BERTH_ACME_EMAIL=owner@e2e.test
   export BERTH_ACME_DIRECTORY=https://localhost:14000/dir
@@ -308,12 +308,12 @@ YML
   curl -fsS --cacert "$BERTH_DATA/issuer.pem" --resolve any.zone.test:18443:127.0.0.1 https://any.zone.test:18443/ | grep -qi "Host: any.zone.test" || fail "the wildcard does not reach the app"
   "$berth" dns replace taken.zone.test
   sleep 3
-  records=$(curl -fsS http://127.0.0.1:18090/records)
+  records=$(curl -fsS http://127.0.0.1:18190/records)
   grep -q "taken.zone.test A 203.0.113.7" <<<"$records" || fail "the record was not replaced: $records"
   if grep -q TXT <<<"$records"; then fail "a challenge was left behind: $records"; fi
   "$berth" rm zoned
   sleep 3
-  records=$(curl -fsS http://127.0.0.1:18090/records)
+  records=$(curl -fsS http://127.0.0.1:18190/records)
   [ "$records" = '["@.zone.test ALIAS cname.vercel-dns.com"]' ] || fail "records stayed after the app was gone: $records"
 fi
 

@@ -31,6 +31,8 @@ jobs:
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/berth-*
-      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes --title "berth ${GITHUB_REF_NAME#v}"
+      # checkout leaves only a lightweight tag, and the notes are in the annotated one.
+      - run: git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --notes-from-tag --title "berth ${GITHUB_REF_NAME#v}"
         env:
           GH_TOKEN: ${{ github.token }}
