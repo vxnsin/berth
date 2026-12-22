@@ -30,7 +30,7 @@ Then create your account:
 ```console
 $ berth init --local
 
-  berthd     http://127.0.0.1:7070              0.3.0
+  berthd     http://127.0.0.1:7070              0.4.0
   proxy      http://berth.localhost             ok
   docker     27.5.1 (linux)                     ok
 
