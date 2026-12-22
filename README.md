@@ -31,7 +31,6 @@ Then create your account:
 $ berth init --local
 
   berthd     http://127.0.0.1:7070              0.1.0
-  data       /var/lib/berth                     ok
   proxy      http://berth.localhost             ok
   docker     27.5.1 (linux)                     ok
 

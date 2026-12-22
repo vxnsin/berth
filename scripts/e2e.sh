@@ -66,7 +66,7 @@ say "init creates the owner"
 "$berth" whoami | grep -q "owner" || fail "init did not sign in as owner"
 
 say "nothing works without signing in"
-if BERTH_TOKEN= BERTH_CONFIG="$BERTH_DATA/none.json" "$berth" ls 2>/dev/null; then fail "ls worked without a token"; fi
+if BERTH_TOKEN="" BERTH_CONFIG="$BERTH_DATA/none.json" "$berth" ls 2>/dev/null; then fail "ls worked without a token"; fi
 code=$(curl -s -o /dev/null -w '%{http_code}' "$BERTH_URL/api/apps")
 [ "$code" = 401 ] || fail "GET /api/apps without a token answered $code"
 

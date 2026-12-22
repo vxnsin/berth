@@ -40,6 +40,7 @@ fi
 echo "== uninstall"
 sh install/install.sh --uninstall
 if up; then fail "berthd still runs"; fi
+hash -r
 if command -v berth; then fail "berth is still there"; fi
 root test -f "$data/berth.db" || fail "the data is gone"
 sh install/install.sh --uninstall --purge

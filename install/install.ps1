@@ -30,6 +30,8 @@ param(
             Stop-Process -Id $p.Id -Force
             $p.WaitForExit(10000) | Out-Null
         }
+        # The cmd.exe around it holds the log open a moment longer.
+        if ($running) { Start-Sleep -Milliseconds 500 }
     }
 
     # Get-ItemProperty would expand %VARIABLES% in the PATH and write them back expanded.

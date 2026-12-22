@@ -21,11 +21,11 @@ try {
     $ErrorActionPreference = 'Continue'
     berth init --local --email owner@install.test 2>&1 | Out-Host
     $ErrorActionPreference = 'Stop'
-    if ((berth whoami) -notmatch 'owner') { Fail 'no account after init' }
+    if ((berth whoami | Out-String) -notmatch 'owner') { Fail 'no account after init' }
 
     '== again, as an update'
     ./install/install.ps1
-    if ((berth whoami) -notmatch 'owner') { Fail 'the account is gone after an update' }
+    if ((berth whoami | Out-String) -notmatch 'owner') { Fail 'the account is gone after an update' }
     if (@(Get-Process berthd).Count -ne 1) { Fail 'more than one berthd runs' }
 
     '== the autostart entry starts it'

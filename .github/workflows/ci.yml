@@ -183,4 +183,5 @@ jobs:
             berth version
             berthd --version
             sh /src/install/install.sh --uninstall
+            hash -r
             ! command -v berth'
