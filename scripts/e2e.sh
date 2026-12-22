@@ -52,6 +52,7 @@ cleanup() {
   docker rm -f berth-routing-web berth-routing-api >/dev/null 2>&1 || true
   docker network rm berth-routing >/dev/null 2>&1 || true
   docker rm -f berth-roll berth-roll_next >/dev/null 2>&1 || true
+  docker rm -f e2e-registry berth-moving berth-moving_next >/dev/null 2>&1 || true
   docker rm -f berth-lantest-web berth-lantest-hidden >/dev/null 2>&1 || true
   docker network rm berth-lantest >/dev/null 2>&1 || true
   docker rm -f e2e-pebble e2e-pebble-files berth-secure-web >/dev/null 2>&1 || true
@@ -180,6 +181,44 @@ list=$("$berth" releases roll)
 echo "$list"
 grep -q "^1 live" <<<"$list" || fail "release 1 is not live"
 "$berth" rm roll
+
+say "a newer image under the same tag is found and installed"
+moving=127.0.0.1:18550/moving:1
+docker run -d --name e2e-registry -p 127.0.0.1:18550:5000 registry:2 >/dev/null
+publish() {
+  printf 'FROM traefik/whoami\nENV WHOAMI_NAME=%s\n' "$1" | docker build -q -t "$moving" - >/dev/null
+  for _ in $(seq 1 10); do docker push -q "$moving" >/dev/null 2>&1 && break; sleep 1; done
+  # Leaves the machine as it is when someone else pushed the image.
+  docker rmi "$moving" >/dev/null
+}
+publish one
+"$berth" deploy moving --image "$moving" --port 80
+images=$("$berth" images check)
+echo "$images"
+grep -Eq '^moving .* newest +off$' <<<"$images" || fail "a fresh image does not count as the newest"
+if "$berth" images update moving; then fail "updated without a newer image"; fi
+publish two
+images=$("$berth" images check)
+echo "$images"
+grep -Eq '^moving .* available +off$' <<<"$images" || fail "the newer image was not found"
+via moving.localhost / | grep -q "Name: one" || fail "the image changed without being asked to"
+"$berth" images update moving
+via moving.localhost / | grep -q "Name: two" || fail "the update did not install the new image"
+"$berth" images | grep -Eq '^moving .* newest ' || fail "the updated app does not count as current"
+"$berth" rollback moving
+via moving.localhost / | grep -q "Name: one" || fail "rollback did not bring the old image back"
+"$berth" images | grep -Eq '^moving .* fixed ' || fail "a rolled back app is not fixed"
+"$berth" images update moving
+
+say "automatic updates install a newer image"
+"$berth" images auto moving on
+publish three
+"$berth" images check
+for _ in $(seq 1 30); do via moving.localhost / | grep -q "Name: three" && break; sleep 1; done
+via moving.localhost / | grep -q "Name: three" || fail "the automatic update did not happen"
+"$berth" audit --action app.update | grep -q berthd || fail "the automatic update is not in the audit log"
+"$berth" rm moving
+docker rm -f e2e-registry >/dev/null
 
 say "rm removes everything"
 "$berth" rm web

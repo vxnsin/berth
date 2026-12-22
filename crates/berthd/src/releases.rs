@@ -49,6 +49,8 @@ fn settings(app: &App) -> App {
         a.host_port = None;
     }
     a.extra.pin = None;
+    a.extra.rev = None;
+    a.extra.auto_update = None;
     a.desired = Default::default();
     a.created_at = 0;
     a.updated_at = 0;

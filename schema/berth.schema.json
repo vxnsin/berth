@@ -136,6 +136,10 @@
           "maxLength": 200,
           "pattern": "^(/[A-Za-z0-9._~-]+)+$"
         },
+        "auto_update": {
+          "description": "Installs a newer image as soon as the registry has one under the same tag. Needs image.",
+          "type": "boolean"
+        },
         "strip_path": {
           "description": "Removes path from the request before the service sees it: /api/users arrives as /users.",
           "type": "boolean",

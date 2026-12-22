@@ -270,6 +270,8 @@ pub fn spec_for(app: &App, revs: &BTreeMap<String, String>) -> ContainerSpec {
     let extra = Extra {
         fixed_port: false,
         pin: None,
+        rev: None,
+        auto_update: None,
         ..app.extra.clone()
     };
     if app.project.is_some() || extra != Extra::default() {
@@ -299,6 +301,9 @@ pub fn spec_for(app: &App, revs: &BTreeMap<String, String>) -> ContainerSpec {
     }
     if let Some(pin) = &app.extra.pin {
         canonical.push_str(&format!("\0pin {pin}"));
+    }
+    if let Some(rev) = &app.extra.rev {
+        canonical.push_str(&format!("\0rev {rev}"));
     }
     let labels = BTreeMap::from([
         (LABEL_APP.to_owned(), app.name.clone()),
@@ -847,6 +852,7 @@ impl<R: Runtime> Engine<R> {
             existing.as_ref(),
             &BTreeSet::new(),
         )?;
+        let rev = kept_rev(existing.as_ref(), &input.image);
         let ts = now();
         let app = App {
             name: input.name,
@@ -863,6 +869,7 @@ impl<R: Runtime> Engine<R> {
             extra: Extra {
                 fixed_port: input.host_port.is_some(),
                 domains,
+                rev,
                 ..Default::default()
             },
             ..Default::default()
@@ -944,6 +951,24 @@ impl<R: Runtime> Engine<R> {
         self.store.upsert(&next)?;
         self.emit(Event::Apps);
         Ok((target.n, self.spawn_job(name, "rollback")))
+    }
+
+    pub fn spec_hash(&self, app: &App) -> String {
+        spec_for(app, &self.revs(app)).labels[LABEL_SPEC].clone()
+    }
+
+    /// Replaces the container with one from the image its registry has under `digest` now.
+    pub fn deploy_image(self: &Arc<Self>, name: &str, digest: &str) -> Result<u64, EngineError> {
+        let mut app = self
+            .store
+            .get(name)?
+            .ok_or_else(|| EngineError::NotFound(format!("no app named '{name}'")))?;
+        app.extra.pin = None;
+        app.extra.rev = Some(digest.to_owned());
+        app.updated_at = now();
+        self.store.upsert(&app)?;
+        self.emit(Event::Apps);
+        Ok(self.spawn_job(name, "update"))
     }
 
     fn check_domains(
@@ -1247,6 +1272,7 @@ impl<R: Runtime> Engine<R> {
                 self.host_port_for(&app_name, port_for_host, s.host_port, old, &reserved)?;
             reserved.extend(host_port);
             let (image, built) = images.remove(svc).unwrap_or_default();
+            let rev = kept_rev(old, &image);
             let app = App {
                 name: app_name,
                 image,
@@ -1277,6 +1303,8 @@ impl<R: Runtime> Engine<R> {
                     ports: s.ports.clone(),
                     public: s.public,
                     pin: None,
+                    rev,
+                    auto_update: s.auto_update,
                 },
             };
             planned.push(app);
@@ -1326,6 +1354,7 @@ impl<R: Runtime> Engine<R> {
         });
         let service = berth_spec::Service {
             image: Some(app.image.clone()),
+            auto_update: self.store.auto_update(&app)?.then_some(true),
             command: app.extra.command.clone().map(berth_spec::Command::Exec),
             port: app.port,
             host_port: app.host_port.filter(|_| app.extra.fixed_port),
@@ -2105,6 +2134,11 @@ impl<R: Runtime> Engine<R> {
     }
 }
 
+/// Without it, a deploy after an image update would replace the container for nothing.
+fn kept_rev(old: Option<&App>, image: &str) -> Option<String> {
+    old.filter(|a| a.image == image.trim())?.extra.rev.clone()
+}
+
 /// The app with the names of its variables only: values can be passwords.
 pub fn without_values(mut app: App) -> App {
     app.env.values_mut().for_each(String::clear);
@@ -2170,6 +2204,7 @@ fn view(
 mod tests {
     use super::*;
     use crate::edge::Reach;
+    use crate::images::{ImageState, Images};
     use berth_runtime::{LogStreamBox, RuntimeInfo};
 
     #[derive(Default)]
@@ -2177,6 +2212,8 @@ mod tests {
         containers: Mutex<Vec<(ContainerInfo, ContainerSpec)>>,
         pulls: Mutex<Vec<String>>,
         images: Mutex<BTreeSet<String>>,
+        /// Image name → digest in the registry.
+        registry: Mutex<BTreeMap<String, String>>,
         networks: Mutex<BTreeSet<String>>,
         removed_volumes: Mutex<Vec<String>>,
         seen_volumes: Mutex<BTreeSet<String>>,
@@ -2223,6 +2260,13 @@ mod tests {
                 id: id.clone(),
                 name: spec.name.clone(),
                 image: spec.image.clone(),
+                image_id: self
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .get(&spec.image)
+                    .cloned()
+                    .unwrap_or_default(),
                 labels: spec.labels.clone(),
                 state: ContainerState::Created,
                 status: "Created".into(),
@@ -2233,7 +2277,10 @@ mod tests {
         async fn start(&self, id: &str) -> berth_runtime::Result<()> {
             self.note("start", id);
             let image = self.snapshot().into_iter().find(|(c, _)| c.id == id);
-            let broken = image.is_some_and(|(_, s)| self.broken.lock().unwrap().contains(&s.image));
+            let broken = image.is_some_and(|(c, s)| {
+                let broken = self.broken.lock().unwrap();
+                broken.contains(&s.image) || broken.contains(&c.image_id)
+            });
             self.set(
                 id,
                 if broken {
@@ -2279,6 +2326,13 @@ mod tests {
                 .unwrap()
                 .contains(image)
                 .then(|| image.to_owned()))
+        }
+        async fn digests(&self, image: &str) -> berth_runtime::Result<Vec<String>> {
+            Ok(vec![image.to_owned()])
+        }
+        async fn registry_digest(&self, image: &str) -> berth_runtime::Result<String> {
+            let found = self.registry.lock().unwrap().get(image).cloned();
+            found.ok_or_else(|| RuntimeError::Failed("no such image".into()))
         }
         async fn build(
             &self,
@@ -3169,5 +3223,137 @@ services:
         });
         assert_eq!(http_status(port, "/health").await, Some(204));
         assert_eq!(http_status(port, "/health").await, Some(503));
+    }
+
+    fn publish(e: &Engine<Fake>, image: &str, digest: &str) {
+        let mut registry = e.runtime.registry.lock().unwrap();
+        registry.insert(image.into(), digest.into());
+    }
+
+    async fn image_state(i: &Images<Fake>) -> (ImageState, Option<String>) {
+        let v = i.view().await.unwrap().apps.remove(0);
+        (v.state, v.detail)
+    }
+
+    #[tokio::test]
+    async fn finds_and_installs_a_newer_image() {
+        let e = engine();
+        let i = Images::new(e.clone(), e.store.clone());
+        publish(&e, "nginx:1", "sha256:a");
+        deploy(&e, "nginx:1").await;
+        assert_eq!(image_state(&i).await, (ImageState::Unknown, None));
+        i.check().await.unwrap();
+        assert_eq!(image_state(&i).await, (ImageState::Current, None));
+        assert!(matches!(
+            i.update("web").await,
+            Err(EngineError::Conflict(_))
+        ));
+
+        publish(&e, "nginx:1", "sha256:b");
+        i.check().await.unwrap();
+        assert_eq!(image_state(&i).await, (ImageState::Available, None));
+        i.update_all().await.unwrap();
+        assert_eq!(
+            image_state(&i).await.0,
+            ImageState::Available,
+            "auto is off"
+        );
+
+        let job = wait(&e, i.update("web").await.unwrap()).await;
+        assert_eq!(job.state, RunState::Ok, "{:?}", job.error);
+        assert_eq!(image_state(&i).await, (ImageState::Current, None));
+        let ids: Vec<_> = e
+            .runtime
+            .snapshot()
+            .into_iter()
+            .map(|c| c.0.image_id)
+            .collect();
+        assert_eq!(ids, ["sha256:b"]);
+
+        // The same settings again replace nothing.
+        let job = deploy(&e, "nginx:1").await;
+        assert!(job.steps.is_empty(), "{:?}", job.steps);
+
+        e.runtime.registry.lock().unwrap().clear();
+        i.check().await.unwrap();
+        let (state, detail) = image_state(&i).await;
+        assert_eq!(state, ImageState::Unknown);
+        assert!(detail.unwrap().contains("no such image"));
+    }
+
+    #[tokio::test]
+    async fn automatic_update_tries_a_broken_image_once() {
+        let e = engine();
+        let i = Images::new(e.clone(), e.store.clone());
+        publish(&e, "nginx:1", "sha256:a");
+        deploy(&e, "nginx:1").await;
+        i.set_auto("web", true).unwrap();
+
+        publish(&e, "nginx:1", "sha256:bad");
+        e.runtime.broken.lock().unwrap().insert("sha256:bad".into());
+        i.check().await.unwrap();
+        i.update_all().await.unwrap();
+        let live = |e: &Engine<Fake>| {
+            let all = e.runtime.snapshot();
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].0.state, ContainerState::Running);
+            all[0].0.image_id.clone()
+        };
+        assert_eq!(live(&e), "sha256:a", "the old container stays");
+        assert_eq!(stored(&e).extra.rev, None);
+        let (state, detail) = image_state(&i).await;
+        assert_eq!(state, ImageState::Available);
+        assert!(detail.unwrap().contains("failed"));
+        let jobs = e.jobs().len();
+        i.update_all().await.unwrap();
+        assert_eq!(e.jobs().len(), jobs, "not again");
+
+        publish(&e, "nginx:1", "sha256:c");
+        i.check().await.unwrap();
+        i.update_all().await.unwrap();
+        assert_eq!(live(&e), "sha256:c");
+        assert!(e.export("web").unwrap().contains("auto_update: true"));
+
+        let id = e.delete("web").unwrap();
+        wait(&e, id).await;
+        deploy(&e, "nginx:1").await;
+        assert!(!i.view().await.unwrap().apps[0].auto, "gone with the app");
+    }
+
+    #[tokio::test]
+    async fn leaves_fixed_stopped_and_built_apps_alone() {
+        let e = engine();
+        let i = Images::new(e.clone(), e.store.clone());
+        shop_running(&e).await;
+        publish(&e, "postgres:17", "sha256:new");
+        i.check().await.unwrap();
+        let v = i.view().await.unwrap();
+        assert_eq!(v.apps.len(), 1, "built services have no registry");
+        assert_eq!(v.apps[0].app, "shop-db");
+        assert!(matches!(
+            i.set_auto("shop-web", true),
+            Err(EngineError::Conflict(_))
+        ));
+        i.set_auto("shop-db", true).unwrap();
+
+        let mut db = e.store.get("shop-db").unwrap().unwrap();
+        db.extra.pin = Some("sha256:old".into());
+        e.store.upsert(&db).unwrap();
+        assert_eq!(image_state(&i).await.0, ImageState::Fixed);
+        let jobs = e.jobs().len();
+        i.update_all().await.unwrap();
+        db.extra.pin = None;
+        db.desired = Desired::Stopped;
+        e.store.upsert(&db).unwrap();
+        i.update_all().await.unwrap();
+        assert_eq!(e.jobs().len(), jobs);
+
+        db.extra.auto_update = Some(false);
+        e.store.upsert(&db).unwrap();
+        assert!(!i.view().await.unwrap().apps[0].auto, "berth.yml decides");
+        assert!(matches!(
+            i.set_auto("shop-db", true),
+            Err(EngineError::Conflict(_))
+        ));
     }
 }

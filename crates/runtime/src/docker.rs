@@ -132,6 +132,7 @@ impl Runtime for Docker {
                     .map(|n| n.trim_start_matches('/').to_owned())
                     .unwrap_or_default(),
                 image: c.image.unwrap_or_default(),
+                image_id: c.image_id.unwrap_or_default(),
                 labels: c
                     .labels
                     .unwrap_or_default()
@@ -313,6 +314,34 @@ impl Runtime for Docker {
             Err(RuntimeError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    async fn digests(&self, image: &str) -> Result<Vec<String>> {
+        let found = self
+            .client()?
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+            .map_err(map_err);
+        match found {
+            Ok(i) => Ok(i
+                .repo_digests
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|d| d.split_once('@').map(|(_, d)| d.to_owned()))
+                .collect()),
+            Err(RuntimeError::NotFound(_)) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn registry_digest(&self, image: &str) -> Result<String> {
+        self.client()?
+            .inspect_registry_image(&normalize_image(image), None)
+            .await
+            .map_err(map_err)?
+            .descriptor
+            .digest
+            .ok_or_else(|| RuntimeError::Failed("the registry gave no digest".into()))
     }
 
     async fn build(&self, req: BuildRequest, log: &(dyn Fn(&str) + Send + Sync)) -> Result<String> {

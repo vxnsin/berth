@@ -133,6 +133,24 @@ $ berth rollback web
 
 A rollback runs the exact image of that release, even if its tag has moved since, with the settings it had. The image has to be on the machine still. Secrets keep their current values, and data in volumes is not touched. The next `berth up` deploys what berth.yml says again.
 
+### New images
+
+berth asks the registry of each app every 6 hours whether its tag points to a newer image. That finds a new `postgres:17`, but not that `postgres:18` exists. Nothing is pulled for the check.
+
+```console
+$ berth images
+APP                  IMAGE                          UPDATE       AUTO
+notes-db             postgres:17                    newest       off
+web                  nginx:1.29                     available    off
+
+$ berth images update web
+$ berth images auto web on
+```
+
+The dashboard shows the same on the page of an app and lists new images on the overview. With automatic updates on, berth installs a new image after the check that finds it. `auto_update: true` on a service in berth.yml does the same and wins over the switch.
+
+An update is a deploy: the health check has to pass, the old version stays if it does not, and `berth rollback` goes back. berth tries an image that failed only once by itself. An app you rolled back, or whose image names a digest, does not update by itself. A database can need more than a new image, so read its release notes before you turn this on.
+
 ## Projects with berth.yml
 
 A project is a `berth.yml` next to your code. It lists services, each with an image or a Dockerfile to build:
@@ -306,6 +324,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth down <project>` | remove a project's apps and network, `--volumes` for its volumes too |
 | `berth secrets <project>` | names of a project's secrets. `set <project> <KEY>` asks for the value or reads it from stdin (`--value <v>` also works), `rm <project> <KEY>` |
 | `berth lan` | whether the local network reaches the dashboard and apps. `on` opens it (`--name <name>` for another name than berth.local), `off` closes it |
+| `berth images` | which apps have a newer image. `check` asks the registries now, `update <app>` or `update --all` installs, `auto <app> on` or `off` switches automatic updates |
 | `berth ports` | whether the internet reaches the ports that should be public, and what to forward in the router. `check` looks again |
 | `berth domains` | domains with their app, certificate and what they resolve to. `retry <domain>` does not wait for the next attempt after a failure |
 | `berth dns` | the Vercel account and its domains. `connect [--team <t>]` asks for the token or takes `BERTH_VERCEL_TOKEN`, `address auto` or `<ip or host>`, `auto <zone> on` or `off`, `replace <domain>`, `disconnect` (admins) |
@@ -345,6 +364,7 @@ berthd --listen 127.0.0.1:7070 --edge 127.0.0.1:80 --data /path/to/data
 | `--acme-directory <url>` | `BERTH_ACME_DIRECTORY` | Let's Encrypt; any CA that speaks ACME with HTTP-01 works |
 | `--acme-ca-root <file>` | `BERTH_ACME_CA_ROOT` | system roots; PEM file for a private CA |
 | `--data <dir>` | `BERTH_DATA` | `~/.local/share/berth`, `~/Library/Application Support/berth` on macOS, `%LOCALAPPDATA%\berth` on Windows |
+| | `BERTH_IMAGE_CHECK` | `off` stops the regular look for newer images, and automatic updates with it |
 | | `BERTH_IP_SERVICE` | `https://api.ipify.org`; answers with the public IPv4 for `berth dns address auto` |
 | | `BERTH_PORT_CHECK` | `off` stops the check of public ports from outside; a URL replaces `https://ifconfig.co/port` with a service that answers the same way |
 | | `BERTH_UPDATE_CHECK` | `off` stops the daily look for a new release |
@@ -382,6 +402,9 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `GET` | `/api/domains` | domains with DNS addresses, certificate state, end date and last error |
 | `POST` | `/api/domains/{domain}/retry` | try again now instead of waiting after a failure |
 | `POST` | `/api/domains/{domain}/replace` | `{"conflict"}`, the text `/api/domains` showed: replace the record that is in the way (admins) |
+| `GET` | `/api/images` | images of apps and whether the registry has a newer one; `POST /api/images/check` asks again |
+| `POST` | `/api/apps/{name}/update` | install the newer image; answers `202` with a job, `409` when there is none |
+| `PUT` | `/api/apps/{name}/auto-update` | `{"on"}` switches automatic updates |
 | `GET` | `/api/ports` | ports that should be public and whether the internet reaches them; `POST /api/ports/check` looks again |
 | `GET`, `POST` | `/api/update` | the running version, a newer release and the progress of an update; `{"version"}` starts one (admins) |
 | `POST` | `/api/update/check` | ask GitHub for the newest release now (admins) |

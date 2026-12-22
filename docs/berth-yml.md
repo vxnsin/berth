@@ -44,6 +44,7 @@ Every service has either `image` or `build`.
 | --- | --- |
 | `image` | image to pull, like `postgres:17`. Without a tag berth uses `latest` |
 | `build` | folder with a Dockerfile, relative to berth.yml, like `.` or `./api`. As a map: `context`, `dockerfile` (default `Dockerfile`) and `args` for build arguments |
+| `auto_update` | `true` installs a newer image as soon as the registry has one under the same tag, `false` never does. Without it `berth images auto` and the dashboard decide. Needs `image` |
 | `command` | replaces the image's command. A list runs as is, a string runs through `/bin/sh -c` |
 | `port` | port the container listens on |
 | `expose` | `local` (default) publishes `port` on `127.0.0.1`. `lan` does the same and gives the service a name in the local network, see below. `internal` publishes nothing; other services of the project still reach it |

@@ -101,6 +101,16 @@ export type PortCheck = {
   checking: boolean;
 };
 
+export type ImageInfo = {
+  app: string;
+  image: string;
+  state: "current" | "available" | "fixed" | "unknown";
+  detail: string | null;
+  auto: boolean;
+  auto_in_file: boolean;
+  checked_at: number | null;
+};
+
 export type Update = {
   current: string;
   available: { version: string; notes: string; url: string } | null;
@@ -226,6 +236,11 @@ export const api = {
   retryDomain: (domain: string) => call<null>("POST", `/api/domains/${encodeURIComponent(domain)}/retry`),
   replaceRecord: (domain: string, conflict: string) =>
     call<null>("POST", `/api/domains/${encodeURIComponent(domain)}/replace`, { conflict }),
+  images: () => call<{ on: boolean; checking: boolean; apps: ImageInfo[] }>("GET", "/api/images"),
+  checkImages: () => call<unknown>("POST", "/api/images/check"),
+  updateImage: (name: string) => call<{ job: number }>("POST", `/api/apps/${encodeURIComponent(name)}/update`),
+  setAutoUpdate: (name: string, on: boolean) =>
+    call<null>("PUT", `/api/apps/${encodeURIComponent(name)}/auto-update`, { on }),
   ports: () => call<{ on: boolean; ports: PortCheck[] }>("GET", "/api/ports"),
   checkPorts: () => call<unknown>("POST", "/api/ports/check"),
   update: () => call<Update>("GET", "/api/update"),

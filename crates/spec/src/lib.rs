@@ -27,6 +27,9 @@ pub struct Service {
     pub image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<Build>,
+    /// Installs a newer image as soon as the registry has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Command>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -594,6 +597,12 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
             None if s.strip_path => c.at(&["services", k, "strip_path"], "strip_path needs a path"),
             None => {}
         }
+        if s.auto_update == Some(true) && s.build.is_some() {
+            c.at(
+                &["services", k, "auto_update"],
+                "auto_update needs an image from a registry, not a build",
+            );
+        }
         if !s.login.is_empty() && !served {
             c.at(
                 &["services", k, "login"],
@@ -899,6 +908,7 @@ services:
             ("", "    path: /a/../b\n", "is not a path like /api"),
             ("", "    path: /\n", "is not a path like /api"),
             ("", "    strip_path: true\n", "needs a path"),
+            ("", "    auto_update: true\n    build: .\n", "not a build"),
             (
                 "",
                 "    expose: internal\n    path: /api\n",

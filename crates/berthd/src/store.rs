@@ -92,6 +92,12 @@ pub struct Extra {
     /// Image id that runs instead of whatever `image` points at now; set by a rollback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
+    /// Digest an image update went to; a new one replaces the container though `image` is the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    /// `auto_update` of berth.yml.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
 }
 
 impl Extra {
@@ -413,6 +419,8 @@ impl Store {
     pub fn delete(&self, name: &str) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM releases WHERE app = ?1", [name])?;
+        let auto = format!("images.auto.{name}");
+        conn.execute("DELETE FROM settings WHERE key = ?1", [auto])?;
         Ok(conn.execute("DELETE FROM apps WHERE name = ?1", [name])? > 0)
     }
 }

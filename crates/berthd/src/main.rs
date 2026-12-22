@@ -24,6 +24,7 @@ mod dns;
 mod edge;
 mod engine;
 mod http;
+mod images;
 mod lan;
 mod outside;
 mod projects_api;
@@ -190,6 +191,7 @@ async fn run(opts: Options, place: update::Place) -> ExitCode {
     });
 
     let needs_setup = store.user_count().map(|n| n == 0).unwrap_or(false);
+    let images = Arc::new(images::Images::new(engine.clone(), store.clone()));
     let ctx = Arc::new(api::Ctx {
         engine: engine.clone(),
         started: Instant::now(),
@@ -199,6 +201,7 @@ async fn run(opts: Options, place: update::Place) -> ExitCode {
         dns,
         updater: updater.clone(),
         outside: outside.clone(),
+        images: images.clone(),
         lan: lan.clone(),
         throttle: auth::Throttle::default(),
     });
@@ -271,6 +274,7 @@ async fn run(opts: Options, place: update::Place) -> ExitCode {
         });
         tokio::spawn(certs.clone().run(engine.clone()));
     }
+    tokio::spawn(images.run());
     tokio::spawn(outside.run(edge_addr, opts.tls.as_ref().map(|t| t.listen)));
     println!("berthd data in {}", opts.data_dir.display());
     if Dashboard::get("index.html").is_none() {

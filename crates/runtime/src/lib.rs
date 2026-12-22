@@ -67,6 +67,7 @@ pub struct ContainerInfo {
     pub id: String,
     pub name: String,
     pub image: String,
+    pub image_id: String,
     pub labels: BTreeMap<String, String>,
     pub state: ContainerState,
     pub status: String,
@@ -138,6 +139,10 @@ pub trait Runtime: Send + Sync + 'static {
     fn logs(&self, id: &str, follow: bool, tail: usize) -> LogStreamBox;
     /// The image id, or None if the image is not on this machine.
     fn image_id(&self, image: &str) -> impl Future<Output = Result<Option<String>>> + Send;
+    /// Digests the image was pulled under; empty when it is not on this machine.
+    fn digests(&self, image: &str) -> impl Future<Output = Result<Vec<String>>> + Send;
+    /// Digest the registry has for this name now. Pulls nothing.
+    fn registry_digest(&self, image: &str) -> impl Future<Output = Result<String>> + Send;
     /// Builds an image and returns its id. Every line of build output goes to `log`.
     fn build(
         &self,

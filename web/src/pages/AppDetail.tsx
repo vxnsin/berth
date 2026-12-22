@@ -3,6 +3,7 @@ import { api, useEvents, useLive, type Job } from "../api";
 import { Link, navigate } from "../router";
 import { useMe } from "../auth";
 import { DnsRecord } from "./Domains";
+import { ImageRow } from "./Images";
 import { Unlock, useShown } from "./Unlock";
 import { Box, JobView, Status, ago, until } from "../ui";
 
@@ -411,6 +412,7 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
                   <dt>container</dt>
                   <dd className="m">{a.container ?? <span className="d">none</span>}</dd>
                 </div>
+                <ImageRow app={name} />
                 <div>
                   <dt>updated</dt>
                   <dd className="m">{ago(a.updated_at)}</dd>

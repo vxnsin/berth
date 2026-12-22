@@ -19,6 +19,7 @@ use crate::auth::{MaybePrincipal, Perm, Principal, Throttle};
 use crate::certs::Certs;
 use crate::dns::{Dns, DnsView};
 use crate::engine::{AppInput, Engine, EngineError, Event, RunState};
+use crate::images::{Images, ImagesView};
 use crate::lan::{Lan, LanView};
 use crate::outside::{Outside, OutsideView};
 use crate::store::{Desired, Store};
@@ -33,6 +34,7 @@ pub struct Ctx {
     pub dns: Arc<Dns>,
     pub updater: Arc<Updater>,
     pub outside: Arc<Outside>,
+    pub images: Arc<Images<Docker>>,
     pub lan: Arc<Lan>,
     pub throttle: Throttle,
 }
@@ -86,6 +88,10 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/domains/{domain}/retry", post(retry_domain))
         .route("/api/domains/{domain}/replace", post(replace_record))
         .route("/api/dns", get(dns))
+        .route("/api/images", get(images))
+        .route("/api/images/check", post(check_images))
+        .route("/api/apps/{name}/update", post(update_app))
+        .route("/api/apps/{name}/auto-update", put(set_auto_update))
         .route("/api/ports", get(ports))
         .route("/api/ports/check", post(check_ports))
         .route("/api/update", get(update).post(start_update))
@@ -232,6 +238,51 @@ fn bad(e: String) -> Failure {
 async fn dns(State(ctx): S, p: Principal) -> Result<Json<DnsView>, Failure> {
     p.require(Perm::Read)?;
     Ok(Json(ctx.dns.view()?))
+}
+
+async fn images(State(ctx): S, p: Principal) -> Result<Json<ImagesView>, Failure> {
+    p.require(Perm::Read)?;
+    Ok(Json(ctx.images.view().await?))
+}
+
+async fn check_images(State(ctx): S, p: Principal) -> Result<Json<ImagesView>, Failure> {
+    p.require(Perm::Deploy)?;
+    ctx.images.check_now().await?;
+    Ok(Json(ctx.images.view().await?))
+}
+
+async fn update_app(
+    State(ctx): S,
+    p: Principal,
+    Path(name): Path<String>,
+) -> Result<Response, Failure> {
+    p.require(Perm::Deploy)?;
+    let job = ctx.images.update(&name).await?;
+    p.audit(&ctx.store, "app.update", &name, &format!("job {job}"));
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "job": job })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct AutoUpdate {
+    on: bool,
+}
+
+async fn set_auto_update(
+    State(ctx): S,
+    p: Principal,
+    Path(name): Path<String>,
+    body: Input<AutoUpdate>,
+) -> Result<StatusCode, Failure> {
+    p.require(Perm::Deploy)?;
+    let on = input(body)?.on;
+    ctx.images.set_auto(&name, on)?;
+    let detail = if on { "on" } else { "off" };
+    p.audit(&ctx.store, "app.auto_update", &name, detail);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn ports(State(ctx): S, p: Principal) -> Result<Json<OutsideView>, Failure> {
