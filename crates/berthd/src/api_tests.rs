@@ -36,6 +36,7 @@ fn app_from(peer: [u8; 4]) -> Router {
         started: Instant::now(),
         data_dir: "data".into(),
         certs: crate::certs::tests::open(&store, &crate::vault::Vault::ephemeral()),
+        dns: crate::dns::tests::open(&store),
         lan: crate::lan::Lan::open(store.clone()).unwrap(),
         store,
         throttle: Default::default(),
@@ -313,6 +314,28 @@ async fn roles_limit_what_people_can_do() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (_, state, _) = call(&app, "GET", "/api/auth/state", None, Auth::Cookie(&viewer)).await;
     assert_eq!(state["user"]["perms"], json!(["read"]));
+
+    let developer = invite_and_join(&app, &owner, "developer", "dev@berth.test").await;
+    let (status, dns, _) = call(&app, "GET", "/api/dns", None, Auth::Cookie(&developer)).await;
+    assert_eq!((status, &dns["connected"]), (StatusCode::OK, &json!(false)));
+    for (method, path, body) in [
+        ("PUT", "/api/dns/vercel", json!({ "token": "x" })),
+        ("DELETE", "/api/dns/vercel", json!({})),
+        (
+            "PUT",
+            "/api/dns/address",
+            json!({ "address": "203.0.113.7" }),
+        ),
+        ("PUT", "/api/dns/zones/example.com", json!({ "auto": true })),
+        (
+            "POST",
+            "/api/domains/a.example.com/replace",
+            json!({ "conflict": "x" }),
+        ),
+    ] {
+        let (status, _, _) = call(&app, method, path, Some(body), Auth::Cookie(&developer)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+    }
 
     let admin = invite_and_join(&app, &owner, "admin", "admin@berth.test").await;
     let (_, users, _) = call(&app, "GET", "/api/users", None, Auth::Cookie(&admin)).await;

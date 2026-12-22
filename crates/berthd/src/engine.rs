@@ -92,6 +92,8 @@ pub struct AppInput {
     pub host_port: Option<u16>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Without it the app keeps the domains it has.
+    pub domains: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -452,11 +454,15 @@ impl<R: Runtime> Engine<R> {
             Some(https) => crate::edge::https_url(h, https),
             None => crate::edge::url(h, port),
         };
+        let names = |app| {
+            let all = routes.hosts(app).iter();
+            all.filter(|h| !h.starts_with("*."))
+        };
         let mut urls = Vec::new();
         if let Some((main, path)) = routes.under(app) {
-            urls.extend(routes.hosts(main).iter().map(|h| url(h) + path));
+            urls.extend(names(main).map(|h| url(h) + path));
         }
-        urls.extend(routes.hosts(app).iter().map(url));
+        urls.extend(names(app).map(url));
         urls
     }
 
@@ -771,6 +777,9 @@ impl<R: Runtime> Engine<R> {
         if let Some(e) = &existing {
             Self::not_in_project(e)?;
         }
+        let kept = existing.as_ref().map(|e| e.extra.domains.clone());
+        let domains = input.domains.or(kept).unwrap_or_default();
+        self.check_domains(&input.name, &domains, input.port)?;
         let host_port = self.host_port_for(
             &input.name,
             input.port,
@@ -790,6 +799,7 @@ impl<R: Runtime> Engine<R> {
             updated_at: ts,
             extra: Extra {
                 fixed_port: input.host_port.is_some(),
+                domains,
                 ..Default::default()
             },
             ..Default::default()
@@ -870,6 +880,33 @@ impl<R: Runtime> Engine<R> {
         self.store.upsert(&next)?;
         self.emit(Event::Apps);
         Ok((target.n, self.spawn_job(name, "rollback")))
+    }
+
+    fn check_domains(
+        &self,
+        app: &str,
+        domains: &[String],
+        port: Option<u16>,
+    ) -> Result<(), EngineError> {
+        if !domains.is_empty() && port.is_none() {
+            return Err(EngineError::BadRequest("domains need a port".into()));
+        }
+        for (i, d) in domains.iter().enumerate() {
+            if !berth_spec::valid_served_domain(d) || d.ends_with(".localhost") {
+                return Err(EngineError::BadRequest(format!(
+                    "'{d}' is not a host name like notes.example.com"
+                )));
+            }
+            if domains[..i].contains(d) {
+                return Err(EngineError::BadRequest(format!("{d} is listed twice")));
+            }
+            if let Some(o) = self.domain_owner(d, app)? {
+                return Err(EngineError::Conflict(format!(
+                    "domain {d} is already used by '{o}'"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn domain_owner(&self, domain: &str, except: &str) -> Result<Option<String>, EngineError> {
@@ -1226,6 +1263,7 @@ impl<R: Runtime> Engine<R> {
                 .collect(),
             secrets: app.extra.secrets.clone(),
             volumes: app.extra.volumes.clone(),
+            domains: app.extra.domains.clone(),
             health: app.extra.health.clone(),
             resources: (memory.is_some() || app.extra.cpus.is_some()).then_some(
                 berth_spec::Resources {
@@ -2244,6 +2282,7 @@ mod tests {
             port: Some(80),
             host_port: None,
             env: BTreeMap::new(),
+            domains: None,
         }
     }
 
@@ -2588,6 +2627,31 @@ services:
     }
 
     #[tokio::test]
+    async fn an_app_keeps_its_domains_until_told_otherwise() {
+        let e = engine();
+        let go = |name: &str, domains: Option<&[&str]>| {
+            let domains = domains.map(|d| d.iter().map(|s| s.to_string()).collect());
+            e.apply(AppInput {
+                domains,
+                ..input(name, "app:1")
+            })
+        };
+        go("web", Some(&["a.example.com", "*.example.com"])).unwrap();
+        assert_eq!(go("web", None).unwrap().0.extra.domains.len(), 2);
+        for bad in ["*.*.example.com", "x.localhost", "A.example.com", "a b"] {
+            assert!(
+                matches!(go("web", Some(&[bad])), Err(EngineError::BadRequest(_))),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            go("other", Some(&["a.example.com"])),
+            Err(EngineError::Conflict(_))
+        ));
+        assert!(go("web", Some(&[])).unwrap().0.extra.domains.is_empty());
+    }
+
+    #[tokio::test]
     async fn redeploy_without_change_does_nothing() {
         let e = engine();
         let (_, id) = e.apply(input("web", "nginx:alpine")).unwrap();
@@ -2891,6 +2955,7 @@ services:
         let e = engine();
         let mut i = input("web", "nginx:alpine");
         i.env.insert("MODE".into(), "prod".into());
+        i.domains = Some(vec!["*.example.com".into()]);
         e.apply(i).unwrap();
         let text = e.export("web").unwrap();
         let f = berth_spec::parse(&text).unwrap_or_else(|p| panic!("{text}\n{p:?}"));
@@ -2899,6 +2964,7 @@ services:
         assert_eq!(app.image.as_deref(), Some("nginx:alpine"));
         assert_eq!(app.port, Some(80));
         assert_eq!(app.env["MODE"].to_string(), "prod");
+        assert_eq!(app.domains, ["*.example.com"]);
         assert!(matches!(e.export("nope"), Err(EngineError::NotFound(_))));
 
         shop_running(&e).await;

@@ -95,13 +95,13 @@
           "default": "local"
         },
         "domains": {
-          "description": "Host names berth's proxy forwards to this service, like notes.example.com. Needs port and expose: local or lan.",
+          "description": "Host names berth's proxy forwards to this service, like notes.example.com, or *.example.com for every name one level below. Needs port and expose: local or lan.",
           "type": "array",
           "uniqueItems": true,
           "items": {
             "type": "string",
             "maxLength": 253,
-            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+            "pattern": "^(\\*\\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
           }
         },
         "redirects": {

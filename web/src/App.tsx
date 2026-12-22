@@ -3,6 +3,7 @@ import { useEvents } from "./api";
 import { AuthGate, useMe } from "./auth";
 import { Account } from "./pages/Account";
 import { AppDetail } from "./pages/AppDetail";
+import { Domains } from "./pages/Domains";
 import { ProjectDetail } from "./pages/ProjectDetail";
 import { NewApp } from "./pages/NewApp";
 import { Overview } from "./pages/Overview";
@@ -59,6 +60,8 @@ function Shell() {
     crumb = name;
   } else if (path === "/account") {
     page = <Account />;
+  } else if (path === "/domains") {
+    page = <Domains />;
   } else if (path === "/team") {
     page = can("admin") ? <Team /> : <Denied />;
   } else if (path === "/audit") {
@@ -90,6 +93,7 @@ function Shell() {
           </Link>
           {ws("/", "harbor")}
           {crumb && <span className="ws on">{crumb}</span>}
+          {ws("/domains", "domains")}
           {can("admin") && ws("/team", "team")}
           {can("admin") && ws("/audit", "audit")}
         </div>

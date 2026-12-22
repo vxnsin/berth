@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, useEvents, useLive, type Job } from "../api";
 import { Link, navigate } from "../router";
 import { useMe } from "../auth";
+import { DnsRecord } from "./Domains";
 import { Box, JobView, Status, ago, until } from "../ui";
 
 const MAX_LOG_CHARS = 200_000;
@@ -43,6 +44,7 @@ function Domains({ app, canRetry }: { app: string; canRetry: boolean }) {
                 )}
               </div>
               <div className="d">{d.addresses.length ? `resolves to ${d.addresses.join(", ")}` : "resolves to nothing"}</div>
+              <DnsRecord d={d} onDone={list.refresh} />
               {d.error && <div className="r wrap">{d.error}</div>}
               {d.error && canRetry && (
                 <button className="btn" onClick={() => retry(d.domain)}>

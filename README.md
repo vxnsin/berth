@@ -201,6 +201,29 @@ berthd --edge 0.0.0.0:80 --acme-email you@example.com
 
 The email address is your contact at Let's Encrypt, and passing it accepts their [terms of service](https://letsencrypt.org/repository/). Every domain then gets its own certificate, HTTPS runs on port 443 and HTTP requests are redirected there. For this to work, the domain's DNS record has to point at the machine, and ports 80 and 443 have to be reachable from the internet. berthd renews a certificate in the last third of its lifetime. If a renewal fails, the old one stays in use and berthd tries again later. `berth domains` and the app's page in the dashboard show what a name resolves to, when its certificate ends and the CA's error if there is one.
 
+### Domains at Vercel
+
+berth can set the DNS records itself for domains whose nameservers are Vercel's. Create a token at [vercel.com/account/tokens](https://vercel.com/account/tokens), then connect it on the dashboard's "domains" page or here:
+
+```console
+$ berth dns connect
+  Vercel token:
+  account    vercel, default team
+  address    not set; run `berth dns address <ip>`
+
+ZONE                             RECORDS
+example.com                      manual
+
+$ berth dns address 203.0.113.7
+$ berth dns auto example.com on
+```
+
+The address is what the records point at: the machine's public IP, or a host name such as a dynamic DNS name. From then on every domain of an app below `example.com` gets its A, AAAA or CNAME record, and loses it when the app or the domain is removed. Domains you leave on manual are never touched.
+
+berth only changes and deletes records it created. If a name already has another record, or a Vercel project uses it, berth leaves it alone and says so in `berth domains` and the dashboard. `berth dns replace <domain>` then points the name at berth. If you edit one of berth's records at Vercel, it counts as yours from then on. `berth dns disconnect` deletes the token and leaves the records.
+
+With `--acme-email`, domains in an automatic zone prove their ownership through a DNS record instead of a call on port 80. That also gives certificates to machines the internet cannot reach, and to wildcards: `domains: ["*.example.com"]` answers every name one level below example.com that no other app has. The token is stored encrypted and never shown again. Vercel tokens can do anything their account can, so limit it to one team and give it an end date.
+
 The `.localhost` names still answer only on the machine itself, and the dashboard only there and in the opened local network. WebSockets and streamed responses pass through.
 
 You can also keep a TLS proxy of your own in front of berth, on the same machine. Its `X-Forwarded-Proto` reaches the app. Have it send `X-Forwarded-For` (Caddy and Traefik do, nginx needs `proxy_set_header`): berth uses that header to keep the `.localhost` names and the dashboard closed to visitors who come through it.
@@ -224,7 +247,7 @@ The dashboard keeps you signed in with an `HttpOnly`, `SameSite=Strict` cookie t
 
 The CLI and scripts use API tokens. A token has scopes (`read`, `deploy`, `delete`, `admin`) and an optional expiry. It can never do more than its owner's role allows, and a token can only create tokens with its own scopes or fewer. `berth login` creates one for this machine and saves it in `~/.config/berth/cli.json` (`%APPDATA%\berth` on Windows, `~/Library/Application Support/berth` on macOS). berthd only stores a SHA-256 of each token, session and invite.
 
-The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and `down`, start and stop, deletes, secret changes, role changes, invites and tokens, with who did it, how (dashboard or which token) and from which address.
+The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and `down`, start and stop, deletes, secret changes, DNS settings, role changes, invites and tokens, with who did it, how (dashboard or which token) and from which address.
 
 ## Commands
 
@@ -234,7 +257,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth login`, `logout` | sign in and save a token for this `berthd`, or revoke it |
 | `berth whoami` | your account, role and the scopes of the token in use |
 | `berth status` | `berthd` version, data directory, proxy address and Docker engine |
-| `berth deploy <name> --image <image>` | create or update an app and run it. Options: `--port <n>`, `--host-port <n>`, `-e KEY=VALUE` (repeatable) |
+| `berth deploy <name> --image <image>` | create or update an app and run it. Options: `--port <n>`, `--host-port <n>`, `--domain <name>` (repeatable, `none` removes them all) and `-e KEY=VALUE` (repeatable) |
 | `berth ls` | apps with status and address |
 | `berth validate [folder]` | check a berth.yml (`-f <file>` for another name) and print `file:line:column` for each problem |
 | `berth new [folder]` | write a berth.yml from werft.yml, a compose file or a Dockerfile. `--name <n>`, `--force` to overwrite |
@@ -244,6 +267,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth secrets <project>` | names of a project's secrets. `set <project> <KEY>` asks for the value or reads it from stdin (`--value <v>` also works), `rm <project> <KEY>` |
 | `berth lan` | whether the local network reaches the dashboard and apps. `on` opens it (`--name <name>` for another name than berth.local), `off` closes it |
 | `berth domains` | domains with their app, certificate and what they resolve to. `retry <domain>` does not wait for the next attempt after a failure |
+| `berth dns` | the Vercel account and its domains. `connect [--team <t>]` asks for the token or takes `BERTH_VERCEL_TOKEN`, `address <ip or host>`, `auto <zone> on` or `off`, `replace <domain>`, `disconnect` (admins) |
 | `berth start`, `stop`, `restart <name>` | change whether an app runs |
 | `berth releases <name>` | the last ten versions that ran, when, and what changed |
 | `berth rollback <name> [--to <n>]` | go back to the version before, or to release `n` |
@@ -258,7 +282,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 
 ## Dashboard
 
-Open the address `berthd` listens on and sign in. The overview shows `berthd`, the Docker engine and all apps, with the services of each project grouped under it. A project page shows its services, its berth.yml and its secrets, where you can set or remove values, and takes the project down. Each app has a page with its address, environment, volumes, limits, its berth.yml, the latest job with build output and live logs, its releases with a button to roll back, plus start, stop, restart, edit and delete. Apps of a project are changed through berth.yml, so they have no edit or delete. "new app" deploys an image from the browser. Buttons your role does not allow are hidden. Under your name you change your profile and password, turn on two-factor sign-in, see your sessions and manage your tokens. Admins also get "team" (people, roles, invite links, all tokens) and "audit".
+Open the address `berthd` listens on and sign in. The overview shows `berthd`, the Docker engine and all apps, with the services of each project grouped under it. A project page shows its services, its berth.yml and its secrets, where you can set or remove values, and takes the project down. Each app has a page with its address, environment, volumes, limits, its berth.yml, the latest job with build output and live logs, its releases with a button to roll back, plus start, stop, restart, edit and delete. Apps of a project are changed through berth.yml, so they have no edit or delete. "new app" deploys an image from the browser. Buttons your role does not allow are hidden. Under your name you change your profile and password, turn on two-factor sign-in, see your sessions and manage your tokens. "domains" lists every domain with its certificate and DNS record, and connects a Vercel account. Admins also get "team" (people, roles, invite links, all tokens) and "audit".
 
 The look (black, red, JetBrains Mono, pixel tiles) lives in `web/src/theme.css`. The tile letters are in `web/src/glyphs.json`, and `node scripts/wordmark.mjs` renders the wordmark and icons in `assets/` from them.
 
@@ -293,7 +317,7 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `POST` | `/api/auth/setup`, `/api/auth/login` | `{"email", "password", "code", "token_name"}`: with `token_name` the answer holds a new API token, otherwise it sets the cookie |
 | `POST` | `/api/auth/logout` | ends the session or revokes the token in use |
 | `GET` | `/api/apps` | all apps with status |
-| `POST` | `/api/apps` | create or update: `{"name", "image", "port", "host_port", "env"}`, answers `202` with the job id |
+| `POST` | `/api/apps` | create or update: `{"name", "image", "port", "host_port", "env", "domains"}`, answers `202` with the job id |
 | `GET`, `DELETE` | `/api/apps/{name}` | one app, or delete it |
 | `POST` | `/api/apps/{name}/start`, `stop`, `restart` | |
 | `GET` | `/api/apps/{name}/releases` | versions that ran, newest first |
@@ -309,6 +333,10 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `GET`, `PUT` | `/api/lan` | name and addresses in the local network; `{"on": true, "name": "berth"}` changes it (admins) |
 | `GET` | `/api/domains` | domains with DNS addresses, certificate state, end date and last error |
 | `POST` | `/api/domains/{domain}/retry` | try again now instead of waiting after a failure |
+| `POST` | `/api/domains/{domain}/replace` | `{"conflict"}`, the text `/api/domains` showed: replace the record that is in the way (admins) |
+| `GET` | `/api/dns` | the Vercel connection, the address for records and the zones |
+| `PUT`, `DELETE` | `/api/dns/vercel` | `{"token", "team"}` connects an account, `DELETE` forgets it (admins) |
+| `PUT` | `/api/dns/address`, `/api/dns/zones/{zone}` | `{"address"}` and `{"auto": true}` (admins) |
 | `GET` | `/api/jobs`, `/api/jobs/{id}` | recent jobs, their steps and build output |
 | `GET` | `/api/events` | server-sent events: `apps` when something changed, `job` on every job update |
 | `PATCH` | `/api/account` | your name and email |

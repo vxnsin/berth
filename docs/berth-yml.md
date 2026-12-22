@@ -79,7 +79,7 @@ services:
 
 With `expose: lan` other devices in your network reach the service at `http://<project>-<service>-berth.local`, and the main service at `http://<project>-berth.local`. This starts once `berth lan on` has opened the harbor to the network. `berth` in these names is the harbor's name and changes with it. Switching between `local` and `lan` does not restart the container.
 
-`domains` adds names of your own. Point their DNS records at the machine and let the proxy listen on a public address (`berthd --edge 0.0.0.0:80`). A domain belongs to one service on the whole harbor. `redirects` need the same DNS records and send visitors on with a permanent redirect that keeps the path.
+`domains` adds names of your own. Point their DNS records at the machine and let the proxy listen on a public address (`berthd --edge 0.0.0.0:80`). Or let berth set the records in your Vercel account, see [Domains at Vercel](../README.md#domains-at-vercel). A domain belongs to one service on the whole harbor. `"*.example.com"` stands for every name one level below example.com that no other service has; quote it, because YAML gives `*` a meaning of its own. `redirects` need the same DNS records and send visitors on with a permanent redirect that keeps the path.
 
 The proxy passes the original `Host` header on and sets `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`.
 

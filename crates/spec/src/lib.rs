@@ -279,6 +279,11 @@ pub fn valid_domain(host: &str) -> bool {
             .is_some_and(|t| t.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// A host name a service can answer, also a wildcard like *.example.com.
+pub fn valid_served_domain(host: &str) -> bool {
+    valid_domain(host.strip_prefix("*.").unwrap_or(host))
+}
+
 /// A path like /api: no slash at the end, nothing that needs escaping.
 pub fn valid_path(path: &str) -> bool {
     path.len() <= 200
@@ -519,7 +524,7 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
         if s.expose == Expose::Lan && s.port.is_none() {
             c.at(&["services", k, "expose"], "expose: lan needs a port");
         }
-        if !s.redirects.is_empty() && s.domains.is_empty() {
+        if !s.redirects.is_empty() && s.domains.iter().all(|d| d.starts_with("*.")) {
             c.at(
                 &["services", k, "redirects"],
                 "redirects go to the first of domains, so add one",
@@ -594,7 +599,7 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
             .map(|d| (d, "domains"))
             .chain(s.redirects.iter().map(|d| (d, "redirects")))
         {
-            if !valid_domain(d) {
+            if !(valid_domain(d) || field == "domains" && valid_served_domain(d)) {
                 c.at(
                     &["services", k, field],
                     format!("'{d}' is not a host name like notes.example.com"),
@@ -908,6 +913,29 @@ services:
 
         let p = problems("schema: 1\nname: x\nservices:\n  web:\n    image: a\n    port: eighty\n");
         assert_eq!(p[0].line, 6);
+    }
+
+    #[test]
+    fn wildcards_are_domains_but_not_redirects() {
+        assert!(valid_served_domain("*.example.com"));
+        for bad in [
+            "*.com.",
+            "*",
+            "a.*.example.com",
+            "*.*.example.com",
+            "*example.com",
+        ] {
+            assert!(!valid_served_domain(bad), "{bad}");
+        }
+        let file = |d: &str, r: &str| {
+            format!(
+                "schema: 1\nname: x\nservices:\n  web:\n    image: a\n    port: 1\n    domains: [{d}]\n    redirects: [{r}]\n"
+            )
+        };
+        let ok = |t: String| parse(&t).is_ok();
+        assert!(ok(file("'*.example.com', example.com", "www.example.com")));
+        assert!(!ok(file("example.com", "'*.example.com'")));
+        assert!(!ok(file("'*.example.com'", "www.example.org")));
     }
 
     #[test]

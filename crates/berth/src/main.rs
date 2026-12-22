@@ -11,6 +11,7 @@ mod account;
 mod client;
 mod config;
 mod context;
+mod dns;
 mod import;
 mod project;
 
@@ -134,6 +135,7 @@ fn main() -> ExitCode {
         Some("down") => project::down(&client, &rest),
         Some("secrets") => project::secrets(&client, &rest),
         Some("domains") => domains(&client, &rest),
+        Some("dns") => dns::dns(&client, &rest),
         Some("lan") => lan(&client, &rest),
         Some("deploy") => deploy(&client, &rest),
         Some("ls" | "apps") => list(&client),
@@ -168,7 +170,7 @@ fn usage() -> String {
            whoami                       show who you are signed in as\n  \
            status                       show berthd and the container runtime\n  \
            deploy <name> --image <img>  create or update an app and run it\n               \
-           [--port <n>] [--host-port <n>] [-e KEY=VALUE]...\n  \
+           [--port <n>] [--host-port <n>] [--domain <d>]... [-e KEY=VALUE]...\n  \
            ls                           list apps\n  \
            start|stop|restart <name>    change whether an app runs\n  \
            releases <name>              list the versions an app ran\n  \
@@ -183,6 +185,8 @@ fn usage() -> String {
            secrets <project>            list secret names; set <project> <KEY>, rm <project> <KEY>\n  \
            lan [on|off] [--name <name>] open dashboard and apps to the local network as berth.local\n  \
            domains [retry <domain>]     domains with DNS and certificate, or try one again now\n  \
+           dns [connect|disconnect]     let berth set DNS records in a Vercel account:\n               \
+           address <ip>, auto <zone> on|off, replace <domain>\n  \
            tokens [ls|create|rm]        API tokens: create <name> --scope deploy --expires 30d\n  \
            users [ls|role|rm]           accounts on this harbor (admins)\n  \
            invite <role> [--days n]     print a one-time sign-up link (admins)\n  \
@@ -338,6 +342,7 @@ fn deploy(client: &Client, args: &[String]) -> Out {
     let mut name = None;
     let mut body = Map::new();
     let mut env = Map::new();
+    let mut domains = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -354,6 +359,7 @@ fn deploy(client: &Client, args: &[String]) -> Out {
                     json!(port(&value_of(args, &mut i, a)?, a)?),
                 );
             }
+            "--domain" => domains.push(value_of(args, &mut i, a)?),
             "-e" | "--env" => {
                 let kv = value_of(args, &mut i, a)?;
                 let (k, v) = kv
@@ -373,6 +379,13 @@ fn deploy(client: &Client, args: &[String]) -> Out {
     }
     body.insert("name".into(), json!(name));
     body.insert("env".into(), Value::Object(env));
+    if domains.as_slice() == ["none"] {
+        domains.clear();
+        body.insert("domains".into(), json!([]));
+    }
+    if !domains.is_empty() {
+        body.insert("domains".into(), json!(domains));
+    }
     let acc: Accepted = api(client, client.post("/api/apps", Some(&Value::Object(body))))?;
     follow(client, acc.job)
 }
@@ -607,6 +620,13 @@ struct Domain {
     https: String,
     expires_at: Option<i64>,
     error: Option<String>,
+    dns: Option<DnsState>,
+}
+
+#[derive(Deserialize)]
+struct DnsState {
+    state: String,
+    detail: Option<String>,
 }
 
 fn domains(client: &Client, args: &[String]) -> Out {
@@ -647,6 +667,20 @@ fn domains(client: &Client, args: &[String]) -> Out {
         println!("{:<32} {:<20} {:<16} {addresses}", d.domain, app, https);
         if let Some(e) = d.error {
             println!("  {e}");
+        }
+        let Some(DnsState { state, detail }) = d.dns else {
+            continue;
+        };
+        let detail = detail.unwrap_or_default();
+        match state.as_str() {
+            "ok" => println!("  vercel: {detail}"),
+            "pending" => println!("  vercel: setting the record"),
+            "conflict" => println!(
+                "  vercel: {detail}\n  `berth dns replace {}` points it at berth",
+                d.domain
+            ),
+            "failed" => println!("  vercel: {detail}"),
+            _ => {}
         }
     }
     Ok(())

@@ -189,6 +189,9 @@ impl Store {
         if version < 5 {
             conn.execute_batch(crate::releases::SCHEMA)?;
         }
+        if version < 6 {
+            conn.execute_batch(crate::dns::SCHEMA)?;
+        }
         let store = Store {
             conn: Arc::new(Mutex::new(conn)),
         };

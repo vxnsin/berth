@@ -120,7 +120,7 @@ impl Routes {
             for d in &a.extra.domains {
                 routes.add(d.clone(), a, Reach::Public, None);
             }
-            if let Some(to) = a.extra.domains.first() {
+            if let Some(to) = a.extra.domains.iter().find(|d| !d.starts_with("*.")) {
                 for d in &a.extra.redirects {
                     routes.add(d.clone(), a, Reach::Public, Some(to));
                 }
@@ -237,7 +237,10 @@ impl Routes {
     }
 
     pub fn find(&self, host: &str, from: Reach) -> Option<&Route> {
-        self.by_host.get(host).filter(|r| from <= r.reach)
+        self.by_host
+            .get(host)
+            .or_else(|| self.by_host.get(&wildcard(host)?))
+            .filter(|r| from <= r.reach)
     }
 
     fn is_dashboard(&self, host: &str, from: Reach) -> bool {
@@ -316,6 +319,11 @@ fn basic(headers: &HeaderMap) -> Option<String> {
         return None;
     }
     String::from_utf8(BASE64.decode(data.trim()).ok()?).ok()
+}
+
+/// *.example.com for notes.example.com.
+pub fn wildcard(host: &str) -> Option<String> {
+    host.split_once('.').map(|(_, rest)| format!("*.{rest}"))
 }
 
 pub fn url(host: &str, port: u16) -> String {
@@ -673,6 +681,20 @@ mod tests {
             &format!("GET /a?b=1 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{headers}\r\n"),
         )
         .await
+    }
+
+    #[test]
+    fn a_wildcard_takes_the_names_nobody_else_has() {
+        let mut all = app("all", None, 1);
+        all.extra.domains = vec!["*.example.com".into()];
+        let mut shop = app("shop", None, 2);
+        shop.extra.domains = vec!["shop.example.com".into()];
+        let r = Routes::plain(&[all, shop], None);
+        let port = |h| r.find(h, Reach::Public).map(|r| r.port);
+        assert_eq!(port("other.example.com"), Some(1));
+        assert_eq!(port("shop.example.com"), Some(2));
+        assert_eq!(port("a.b.example.com"), None);
+        assert_eq!(port("example.com"), None);
     }
 
     #[test]

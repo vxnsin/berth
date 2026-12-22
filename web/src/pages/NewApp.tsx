@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, type AppInput } from "../api";
+import { api, useLive, type AppInput } from "../api";
 import { Link, navigate } from "../router";
 import { Box } from "../ui";
 
@@ -21,6 +21,8 @@ export function NewApp({ from }: { from: string | null }) {
   const [port, setPort] = useState("");
   const [hostPort, setHostPort] = useState("");
   const [env, setEnv] = useState("");
+  const [domains, setDomains] = useState("");
+  const dns = useLive(api.dns, 60_000);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -33,6 +35,7 @@ export function NewApp({ from }: { from: string | null }) {
         setImage(a.image);
         setPort(a.port ? String(a.port) : "");
         setHostPort(a.fixed_port && a.host_port ? String(a.host_port) : "");
+        setDomains(a.domains.join(" "));
         setEnv(Object.entries(a.env).map(([k, v]) => `${k}=${v}`).join("\n"));
       })
       .catch((e) => setError(String(e.message ?? e)));
@@ -42,7 +45,7 @@ export function NewApp({ from }: { from: string | null }) {
     e.preventDefault();
     const parsed = parseEnv(env);
     if (typeof parsed === "string") return setError(parsed);
-    const input: AppInput = { name: name.trim(), image: image.trim(), env: parsed };
+    const input: AppInput = { name: name.trim(), image: image.trim(), env: parsed, domains: domains.toLowerCase().split(/[\s,]+/).filter(Boolean) };
     if (port) input.port = Number(port);
     if (port && hostPort) input.host_port = Number(hostPort);
     setBusy(true);
@@ -107,6 +110,33 @@ export function NewApp({ from }: { from: string | null }) {
             </label>
           </div>
           <p className="hint d">The container port is published on 127.0.0.1 only. Leave the local port empty to get a free one from 20000.</p>
+          <label>
+            <span>domains, separated by spaces</span>
+            <input
+              value={domains}
+              onChange={(e) => setDomains(e.target.value)}
+              placeholder={`notes.${dns.data?.zones.find((z) => z.auto)?.zone ?? "example.com"}`}
+              spellCheck={false}
+              disabled={!port}
+            />
+          </label>
+          {!!dns.data?.zones.length && (
+            <div className="actions">
+              <span className="d">at vercel:</span>
+              {dns.data.zones.map((z) => (
+                <button
+                  key={z.zone}
+                  type="button"
+                  className="btn small"
+                  disabled={!port}
+                  title={z.auto ? "berth sets the DNS record" : "you set the DNS record"}
+                  onClick={() => setDomains((d) => `${d.trim()} ${name || "app"}.${z.zone}`.trim())}
+                >
+                  + {name || "app"}.{z.zone}
+                </button>
+              ))}
+            </div>
+          )}
           <label>
             <span>environment</span>
             <textarea value={env} onChange={(e) => setEnv(e.target.value)} placeholder={"KEY=value\nOTHER=value"} rows={4} spellCheck={false} />

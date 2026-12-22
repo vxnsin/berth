@@ -217,6 +217,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "if-addrs",
  "instant-acme",

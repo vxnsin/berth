@@ -8,7 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use berth_runtime::{Docker, Runtime};
 use futures_util::{Stream, StreamExt, stream};
@@ -17,6 +17,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::auth::{MaybePrincipal, Perm, Principal, Throttle};
 use crate::certs::Certs;
+use crate::dns::{Dns, DnsView};
 use crate::engine::{AppInput, Engine, EngineError, Event};
 use crate::lan::{Lan, LanView};
 use crate::store::{Desired, Store};
@@ -27,6 +28,7 @@ pub struct Ctx {
     pub data_dir: PathBuf,
     pub store: Store,
     pub certs: Arc<Certs>,
+    pub dns: Arc<Dns>,
     pub lan: Arc<Lan>,
     pub throttle: Throttle,
 }
@@ -77,6 +79,11 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/lan", get(lan).put(set_lan))
         .route("/api/domains", get(domains))
         .route("/api/domains/{domain}/retry", post(retry_domain))
+        .route("/api/domains/{domain}/replace", post(replace_record))
+        .route("/api/dns", get(dns))
+        .route("/api/dns/vercel", put(connect_dns).delete(disconnect_dns))
+        .route("/api/dns/address", put(set_dns_address))
+        .route("/api/dns/zones/{zone}", put(set_dns_zone))
         .route("/api/jobs", get(list_jobs))
         .route("/api/jobs/{id}", get(get_job))
         .route("/api/events", get(events))
@@ -200,6 +207,111 @@ async fn retry_domain(
         .map_err(|e| Failure(StatusCode::CONFLICT, e))?;
     p.audit(&ctx.store, "domain.retry", &domain, "");
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+type Input<T> = Result<Json<T>, axum::extract::rejection::JsonRejection>;
+
+fn input<T>(body: Input<T>) -> Result<T, Failure> {
+    body.map(|Json(v)| v)
+        .map_err(|e| Failure(StatusCode::BAD_REQUEST, e.body_text()))
+}
+
+fn bad(e: String) -> Failure {
+    Failure(StatusCode::BAD_REQUEST, e)
+}
+
+async fn dns(State(ctx): S, p: Principal) -> Result<Json<DnsView>, Failure> {
+    p.require(Perm::Read)?;
+    Ok(Json(ctx.dns.view()?))
+}
+
+#[derive(Deserialize)]
+struct ConnectInput {
+    token: String,
+    team: Option<String>,
+}
+
+async fn connect_dns(
+    State(ctx): S,
+    p: Principal,
+    body: Input<ConnectInput>,
+) -> Result<Json<DnsView>, Failure> {
+    p.require(Perm::Admin)?;
+    let i = input(body)?;
+    ctx.dns
+        .connect(&i.token, i.team.as_deref())
+        .await?
+        .map_err(bad)?;
+    let team = i.team.unwrap_or_default();
+    p.audit(&ctx.store, "dns.connect", "vercel", &team);
+    ctx.engine.changed();
+    Ok(Json(ctx.dns.view()?))
+}
+
+async fn disconnect_dns(State(ctx): S, p: Principal) -> Result<Json<DnsView>, Failure> {
+    p.require(Perm::Admin)?;
+    ctx.dns.disconnect().await?;
+    p.audit(&ctx.store, "dns.disconnect", "vercel", "");
+    ctx.engine.changed();
+    Ok(Json(ctx.dns.view()?))
+}
+
+#[derive(Deserialize)]
+struct AddressInput {
+    address: String,
+}
+
+async fn set_dns_address(
+    State(ctx): S,
+    p: Principal,
+    body: Input<AddressInput>,
+) -> Result<Json<DnsView>, Failure> {
+    p.require(Perm::Admin)?;
+    let i = input(body)?;
+    ctx.dns.set_address(&i.address)?.map_err(bad)?;
+    p.audit(&ctx.store, "dns.address", i.address.trim(), "");
+    Ok(Json(ctx.dns.view()?))
+}
+
+#[derive(Deserialize)]
+struct ZoneInput {
+    auto: bool,
+}
+
+async fn set_dns_zone(
+    State(ctx): S,
+    p: Principal,
+    Path(zone): Path<String>,
+    body: Input<ZoneInput>,
+) -> Result<Json<DnsView>, Failure> {
+    p.require(Perm::Admin)?;
+    let auto = input(body)?.auto;
+    ctx.dns.set_auto(&zone, auto)?.map_err(bad)?;
+    let action = if auto { "dns.auto" } else { "dns.manual" };
+    p.audit(&ctx.store, action, &zone, "");
+    ctx.engine.changed();
+    Ok(Json(ctx.dns.view()?))
+}
+
+#[derive(Deserialize)]
+struct ReplaceInput {
+    /// The conflict as shown, so nothing else gets replaced.
+    conflict: String,
+}
+
+async fn replace_record(
+    State(ctx): S,
+    p: Principal,
+    Path(domain): Path<String>,
+    body: Input<ReplaceInput>,
+) -> Result<StatusCode, Failure> {
+    p.require(Perm::Admin)?;
+    let i = input(body)?;
+    ctx.dns
+        .replace(&domain, &i.conflict)
+        .map_err(|e| Failure(StatusCode::CONFLICT, e))?;
+    p.audit(&ctx.store, "dns.replace", &domain, &i.conflict);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_apps(State(ctx): S, p: Principal) -> Result<Response, Failure> {

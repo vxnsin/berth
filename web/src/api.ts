@@ -87,6 +87,16 @@ export type Domain = {
   expires_at: number | null;
   error: string | null;
   next_try: number | null;
+  dns: { zone: string; state: "manual" | "pending" | "ok" | "conflict" | "failed"; detail: string | null } | null;
+};
+
+export type Dns = {
+  connected: boolean;
+  team: string | null;
+  address: string | null;
+  suggestion: string | null;
+  zones: { zone: string; auto: boolean; served: boolean }[];
+  error: string | null;
 };
 
 export type SecretMeta = { key: string; updated_by: string; updated_at: number };
@@ -112,6 +122,7 @@ export type AppInput = {
   port?: number;
   host_port?: number;
   env: Record<string, string>;
+  domains?: string[];
 };
 
 export type Role = "owner" | "admin" | "developer" | "viewer";
@@ -190,6 +201,13 @@ export const api = {
   setLan: (b: { on: boolean; name?: string }) => call<Lan>("PUT", "/api/lan", b),
   domains: () => call<Domain[]>("GET", "/api/domains"),
   retryDomain: (domain: string) => call<null>("POST", `/api/domains/${encodeURIComponent(domain)}/retry`),
+  replaceRecord: (domain: string, conflict: string) =>
+    call<null>("POST", `/api/domains/${encodeURIComponent(domain)}/replace`, { conflict }),
+  dns: () => call<Dns>("GET", "/api/dns"),
+  connectVercel: (b: { token: string; team?: string }) => call<Dns>("PUT", "/api/dns/vercel", b),
+  disconnectVercel: () => call<Dns>("DELETE", "/api/dns/vercel"),
+  setDnsAddress: (address: string) => call<Dns>("PUT", "/api/dns/address", { address }),
+  setDnsZone: (zone: string, auto: boolean) => call<Dns>("PUT", `/api/dns/zones/${encodeURIComponent(zone)}`, { auto }),
   projects: () => call<Project[]>("GET", "/api/projects"),
   project: (name: string) => call<Project>("GET", `/api/projects/${encodeURIComponent(name)}`),
   down: (name: string, volumes: boolean) =>

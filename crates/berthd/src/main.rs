@@ -20,6 +20,7 @@ mod api_tests;
 mod auth;
 mod certs;
 mod crypto;
+mod dns;
 mod edge;
 mod engine;
 mod lan;
@@ -99,8 +100,17 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let dns = match dns::Dns::open(store.clone(), vault.clone()) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("berthd: cannot set up HTTPS requests: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    certs.set_dns(dns.clone());
     let engine = Arc::new(engine::Engine::new(Docker::connect(), store.clone(), vault));
     engine.set_certs(certs.clone());
+    tokio::spawn(dns.clone().run(engine.clone()));
     let lan = match lan::Lan::open(store.clone()) {
         Ok(l) => l,
         Err(e) => {
@@ -145,6 +155,7 @@ async fn main() -> ExitCode {
         data_dir: opts.data_dir.clone(),
         store,
         certs: certs.clone(),
+        dns,
         lan: lan.clone(),
         throttle: auth::Throttle::default(),
     });

@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use axum::serve::Listener;
@@ -27,7 +27,8 @@ use tokio_rustls::rustls::sign::CertifiedKey;
 use tokio_rustls::rustls::{self, ServerConfig};
 use tokio_rustls::server::TlsStream;
 
-use crate::edge::Routes;
+use crate::dns::{Dns, HostView, Txt};
+use crate::edge::{Routes, wildcard};
 use crate::engine::{Engine, Event};
 use crate::store::{Store, now};
 use crate::vault::Vault;
@@ -54,6 +55,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 const ISSUE_TIMEOUT: Duration = Duration::from_secs(180);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
+/// Until all name servers know a new record.
+const DNS_SETTLE: Duration = Duration::from_secs(15);
 /// Without a DNS record nothing is asked of the CA, so looking again soon costs nothing.
 const DNS_RETRY: i64 = 60;
 /// Let's Encrypt allows five failed validations per hour and name.
@@ -169,7 +172,7 @@ impl Store {
         Ok(())
     }
 
-    fn delete_setting(&self, key: &str) -> rusqlite::Result<()> {
+    pub fn delete_setting(&self, key: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
         Ok(())
@@ -213,6 +216,8 @@ pub struct DomainView {
     pub expires_at: Option<i64>,
     pub error: Option<String>,
     pub next_try: Option<i64>,
+    /// The record at the DNS provider, for domains in a connected account.
+    pub dns: Option<HostView>,
 }
 
 struct Live {
@@ -233,6 +238,9 @@ pub struct Certs {
     /// Domains whose next attempt should not wait for `next_try`.
     asked: Mutex<HashSet<String>>,
     wake: Notify,
+    dns: OnceLock<Arc<Dns>>,
+    /// DNS-01 challenges to take back.
+    txts: Mutex<Vec<Txt>>,
 }
 
 impl std::fmt::Debug for Certs {
@@ -302,14 +310,25 @@ impl Certs {
             issuing: Mutex::default(),
             asked: Mutex::default(),
             wake: Notify::new(),
+            dns: OnceLock::new(),
+            txts: Mutex::default(),
         }))
+    }
+
+    pub fn set_dns(&self, dns: Arc<Dns>) {
+        let _ = self.dns.set(dns);
+    }
+
+    fn dns_for(&self, domain: &str) -> Option<&Arc<Dns>> {
+        self.dns.get().filter(|d| d.handles(domain))
     }
 
     /// The HTTPS port if `host` has a certificate that is still valid.
     pub fn https_port(&self, host: &str) -> Option<u16> {
         let port = Some(self.port.load(Ordering::Relaxed)).filter(|p| *p != 0)?;
         let live = self.live.read().unwrap();
-        live.get(host).filter(|l| l.not_after > now()).map(|_| port)
+        let valid = |name: &str| live.get(name).is_some_and(|l| l.not_after > now());
+        (valid(host) || wildcard(host).is_some_and(|w| valid(&w))).then_some(port)
     }
 
     pub fn challenge(&self, token: &str) -> Option<String> {
@@ -384,6 +403,7 @@ impl Certs {
                     expires_at: (on && row.valid(t)).then_some(row.not_after),
                     next_try: (on && row.error.is_some()).then_some(row.next_try),
                     error: row.error.filter(|_| on),
+                    dns: self.dns.get().and_then(|d| d.host(domain)),
                 }
             })
             .collect();
@@ -455,7 +475,16 @@ impl Certs {
             }
             *self.issuing.lock().unwrap() = Some(domain.clone());
             engine.changed();
-            let result = if resolve(&domain).await.is_empty() {
+            let over_dns = self.dns_for(&domain).is_some();
+            let result = if domain.starts_with("*.") && !over_dns {
+                Err((
+                    format!(
+                        "a certificate for {domain} needs a DNS provider: connect Vercel and make the zone automatic"
+                    ),
+                    row.fails,
+                    DNS_RETRY,
+                ))
+            } else if !over_dns && resolve(&domain).await.is_empty() {
                 Err((
                     format!(
                         "{domain} has no DNS record; point an A or AAAA record at this machine"
@@ -472,6 +501,12 @@ impl Certs {
             };
             *self.issuing.lock().unwrap() = None;
             self.challenges.lock().unwrap().clear();
+            let txts = std::mem::take(&mut *self.txts.lock().unwrap());
+            if let Some(dns) = self.dns.get() {
+                for txt in txts {
+                    dns.remove_txt(txt).await;
+                }
+            }
             match result {
                 Ok(()) => println!("berthd: certificate for {domain} is ready"),
                 Err((e, fails, wait)) => {
@@ -568,7 +603,7 @@ impl Certs {
                 return Err(self.account_failed(acme, e));
             }
         };
-        self.validate(&mut order).await?;
+        self.validate(&mut order, domain).await?;
 
         let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
         let mut params =
@@ -580,11 +615,26 @@ impl Certs {
         self.install(domain, &chain, &key.serialize_pem())
     }
 
-    async fn validate(&self, order: &mut Order) -> Result<(), String> {
+    async fn validate(&self, order: &mut Order, domain: &str) -> Result<(), String> {
+        let dns = self.dns_for(domain);
         let mut all = order.authorizations();
         while let Some(authz) = all.next().await {
             let mut authz = authz.map_err(reason)?;
             if authz.status == AuthorizationStatus::Valid {
+                continue;
+            }
+            if let Some(dns) = dns {
+                let mut challenge = authz
+                    .challenge(ChallengeType::Dns01)
+                    .ok_or("the CA offers no DNS-01 challenge")?;
+                let base = domain.strip_prefix("*.").unwrap_or(domain);
+                let value = challenge.key_authorization().dns_value();
+                let txt = dns
+                    .put_txt(&format!("_acme-challenge.{base}"), &value)
+                    .await?;
+                self.txts.lock().unwrap().push(txt);
+                tokio::time::sleep(DNS_SETTLE).await;
+                challenge.set_ready().await.map_err(reason)?;
                 continue;
             }
             let mut challenge = authz
@@ -645,7 +695,9 @@ fn is_unknown_account(e: &instant_acme::Error) -> bool {
 }
 
 async fn resolve(domain: &str) -> Vec<String> {
-    let lookup = tokio::net::lookup_host((domain, 80));
+    // Resolvers refuse to look up a star.
+    let name = domain.replacen('*', "berth-wildcard", 1);
+    let lookup = tokio::net::lookup_host((name, 80));
     match tokio::time::timeout(DNS_TIMEOUT, lookup).await {
         Ok(Ok(found)) => found
             .map(|a| a.ip().to_string())
@@ -659,7 +711,10 @@ async fn resolve(domain: &str) -> Vec<String> {
 impl ResolvesServerCert for Certs {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let name = hello.server_name()?.to_ascii_lowercase();
-        self.live.read().unwrap().get(&name).map(|l| l.key.clone())
+        let live = self.live.read().unwrap();
+        live.get(&name)
+            .or_else(|| live.get(&wildcard(&name)?))
+            .map(|l| l.key.clone())
     }
 }
 
@@ -778,6 +833,9 @@ pub mod tests {
         assert_eq!(certs.https_port("a.example.com"), Some(443));
         assert_eq!(certs.https_port("old.example.com"), None);
         assert_eq!(certs.https_port("b.example.com"), None);
+        self_signed(&certs, "*.example.com", 30);
+        assert_eq!(certs.https_port("b.example.com"), Some(443));
+        assert_eq!(certs.https_port("c.b.example.com"), None);
 
         let other = open(&store, &Vault::ephemeral());
         assert!(other.live.read().unwrap().is_empty());
