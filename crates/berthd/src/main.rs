@@ -25,6 +25,7 @@ mod edge;
 mod engine;
 mod http;
 mod lan;
+mod outside;
 mod projects_api;
 mod releases;
 mod store;
@@ -140,6 +141,13 @@ async fn run(opts: Options, place: update::Place) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let outside = match outside::Outside::new(store.clone()) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("berthd: cannot set up HTTPS requests: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let engine = Arc::new(engine::Engine::new(Docker::connect(), store.clone(), vault));
     engine.set_certs(certs.clone());
     tokio::spawn(dns.clone().run(engine.clone()));
@@ -189,6 +197,7 @@ async fn run(opts: Options, place: update::Place) -> ExitCode {
         certs: certs.clone(),
         dns,
         updater: updater.clone(),
+        outside: outside.clone(),
         lan: lan.clone(),
         throttle: auth::Throttle::default(),
     });
@@ -261,6 +270,7 @@ async fn run(opts: Options, place: update::Place) -> ExitCode {
         });
         tokio::spawn(certs.clone().run(engine.clone()));
     }
+    tokio::spawn(outside.run(edge_addr, opts.tls.as_ref().map(|t| t.listen)));
     println!("berthd data in {}", opts.data_dir.display());
     if Dashboard::get("index.html").is_none() {
         eprintln!("berthd: dashboard not embedded, build web/ before compiling");

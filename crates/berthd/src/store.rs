@@ -86,6 +86,9 @@ pub struct Extra {
     /// Published besides `port`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<Port>,
+    /// `ports` should be reachable from the internet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
     /// Image id that runs instead of whatever `image` points at now; set by a rollback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,

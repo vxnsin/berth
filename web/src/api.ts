@@ -91,6 +91,16 @@ export type Domain = {
   dns: { zone: string; state: "manual" | "pending" | "ok" | "conflict" | "failed"; detail: string | null } | null;
 };
 
+export type PortCheck = {
+  port: number;
+  proto: "tcp" | "udp";
+  apps: string[];
+  state: "open" | "closed" | "local" | "waiting" | "unknown";
+  detail: string | null;
+  checked_at: number | null;
+  checking: boolean;
+};
+
 export type Update = {
   current: string;
   available: { version: string; notes: string; url: string } | null;
@@ -213,6 +223,8 @@ export const api = {
   retryDomain: (domain: string) => call<null>("POST", `/api/domains/${encodeURIComponent(domain)}/retry`),
   replaceRecord: (domain: string, conflict: string) =>
     call<null>("POST", `/api/domains/${encodeURIComponent(domain)}/replace`, { conflict }),
+  ports: () => call<{ on: boolean; ports: PortCheck[] }>("GET", "/api/ports"),
+  checkPorts: () => call<unknown>("POST", "/api/ports/check"),
   update: () => call<Update>("GET", "/api/update"),
   checkUpdate: () => call<Update>("POST", "/api/update/check"),
   startUpdate: (version: string) => call<Update>("POST", "/api/update", { version }),

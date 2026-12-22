@@ -221,6 +221,22 @@ berthd --edge 0.0.0.0:80 --acme-email you@example.com
 
 The email address is your contact at Let's Encrypt, and passing it accepts their [terms of service](https://letsencrypt.org/repository/). Every domain then gets its own certificate, HTTPS runs on port 443 and HTTP requests are redirected there. For this to work, the domain's DNS record has to point at the machine, and ports 80 and 443 have to be reachable from the internet. berthd renews a certificate in the last third of its lifetime. If a renewal fails, the old one stays in use and berthd tries again later. `berth domains` and the app's page in the dashboard show what a name resolves to, when its certificate ends and the CA's error if there is one.
 
+### Ports in your router
+
+At home the router has to forward ports to the machine before the internet reaches them. berth checks that for ports that should be public: 80 and 443 when an app has a domain and the proxy listens beyond this machine, and the `ports` of services with `public: true` in berth.yml. If one is closed, `berth up`, `berth ports`, the dashboard's overview and the log say so:
+
+```console
+$ berth ports
+PORT         INTERNET   APPS
+80/tcp       open       notes-web
+1935/tcp     closed     tally-app
+  port 1935 is closed from the internet, tried at 203.0.113.7: forward TCP 1935 in your router to 192.168.1.20
+```
+
+berth does not change the router. After you did, `berth ports check` or the button in the dashboard looks again; otherwise berth looks every half hour while a port is closed and once a day when it is open.
+
+A port can only be tested from outside, so berthd asks [ifconfig.co](https://ifconfig.co), which connects back to the address the question came from. The service learns your public IP address and the port number. It is asked at most once a minute, over IPv4, and only when a port should be public. `BERTH_PORT_CHECK=off` turns this off. UDP ports cannot be tested this way. An app behind a tunnel or a CDN needs no open port, so a closed one is fine there.
+
 ### Domains at Vercel
 
 berth can set the DNS records itself for domains whose nameservers are Vercel's. Create a token at [vercel.com/account/tokens](https://vercel.com/account/tokens), then connect it on the dashboard's "domains" page or here:
@@ -286,6 +302,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth down <project>` | remove a project's apps and network, `--volumes` for its volumes too |
 | `berth secrets <project>` | names of a project's secrets. `set <project> <KEY>` asks for the value or reads it from stdin (`--value <v>` also works), `rm <project> <KEY>` |
 | `berth lan` | whether the local network reaches the dashboard and apps. `on` opens it (`--name <name>` for another name than berth.local), `off` closes it |
+| `berth ports` | whether the internet reaches the ports that should be public, and what to forward in the router. `check` looks again |
 | `berth domains` | domains with their app, certificate and what they resolve to. `retry <domain>` does not wait for the next attempt after a failure |
 | `berth dns` | the Vercel account and its domains. `connect [--team <t>]` asks for the token or takes `BERTH_VERCEL_TOKEN`, `address <ip or host>`, `auto <zone> on` or `off`, `replace <domain>`, `disconnect` (admins) |
 | `berth update` | install the newest release of berth on this harbor, `--check` only shows it (admins) |
@@ -322,6 +339,7 @@ berthd --listen 127.0.0.1:7070 --edge 127.0.0.1:80 --data /path/to/data
 | `--acme-directory <url>` | `BERTH_ACME_DIRECTORY` | Let's Encrypt; any CA that speaks ACME with HTTP-01 works |
 | `--acme-ca-root <file>` | `BERTH_ACME_CA_ROOT` | system roots; PEM file for a private CA |
 | `--data <dir>` | `BERTH_DATA` | `~/.local/share/berth`, `~/Library/Application Support/berth` on macOS, `%LOCALAPPDATA%\berth` on Windows |
+| | `BERTH_PORT_CHECK` | `off` stops the check of public ports from outside; a URL replaces `https://ifconfig.co/port` with a service that answers the same way |
 | | `BERTH_UPDATE_CHECK` | `off` stops the daily look for a new release |
 
 The data directory holds `berth.db` and `secrets.key`, the key that encrypts secrets and the private keys of certificates (ChaCha20-Poly1305). Back them up together: neither can be read without the key.
@@ -356,6 +374,7 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `GET` | `/api/domains` | domains with DNS addresses, certificate state, end date and last error |
 | `POST` | `/api/domains/{domain}/retry` | try again now instead of waiting after a failure |
 | `POST` | `/api/domains/{domain}/replace` | `{"conflict"}`, the text `/api/domains` showed: replace the record that is in the way (admins) |
+| `GET` | `/api/ports` | ports that should be public and whether the internet reaches them; `POST /api/ports/check` looks again |
 | `GET`, `POST` | `/api/update` | the running version, a newer release and the progress of an update; `{"version"}` starts one (admins) |
 | `POST` | `/api/update/check` | ask GitHub for the newest release now (admins) |
 | `GET` | `/api/dns` | the Vercel connection, the address for records and the zones |

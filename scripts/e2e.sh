@@ -10,6 +10,7 @@ export BERTH_CONFIG="$BERTH_DATA/cli.json"
 export BERTH_PASSWORD=e2e-harbor-password
 edge=127.0.0.1:18100
 export BERTH_EDGE=$edge
+export BERTH_PORT_CHECK=http://127.0.0.1:18191
 berth="$bin/berth"
 app_url=http://127.0.0.1:18080
 
@@ -33,7 +34,17 @@ if [ -n "${CI:-}" ]; then
   export BERTH_ACME_CA_ROOT="$BERTH_DATA/pebble/certs/pebble.minica.pem"
 fi
 
+# Stands in for the service that looks at our ports from the internet: only 18092 is open.
+node -e 'require("http").createServer((q, r) => {
+  const port = Number(q.url.slice(1));
+  r.end(JSON.stringify({ ip: "203.0.113.7", port, reachable: port === 18092 }));
+}).listen(18191, "127.0.0.1")' &
+outside=$!
+
 cleanup() {
+  kill "$outside" 2>/dev/null || true
+  docker rm -f berth-public-web >/dev/null 2>&1 || true
+  docker network rm berth-public >/dev/null 2>&1 || true
   [ -z "${vercel:-}" ] || kill "$vercel" 2>/dev/null || true
   docker rm -f berth-zoned >/dev/null 2>&1 || true
   docker rm -f berth-routing-web berth-routing-api >/dev/null 2>&1 || true
@@ -248,6 +259,28 @@ grep -q "using compose.yml" <<<"$out" || fail "up did not say it used compose.ym
 grep -q "left out 'privileged'" <<<"$out" || fail "up did not name the left-out key"
 curl -fsS http://127.0.0.1:18090 | grep -q "Name: composed" || fail "the compose service does not answer"
 curl -fsS "http://$(hostname -I | cut -d' ' -f1):18091" | grep -q "Name: composed" || fail "the extra port does not answer from outside"
+
+say "a public port that the internet does not reach is reported"
+mkdir -p "$BERTH_DATA/public"
+cat >"$BERTH_DATA/public/berth.yml" <<YML
+schema: 1
+name: public
+services:
+  web:
+    image: traefik/whoami
+    port: 80
+    ports: ["18092:80", "18093:80"]
+    public: true
+YML
+out=$("$berth" up "$BERTH_DATA/public")
+echo "$out"
+grep -q "forward TCP 18093 in your router to" <<<"$out" || fail "up did not name the closed port"
+if grep -q "TCP 18092" <<<"$out"; then fail "up named an open port"; fi
+out=$("$berth" ports check)
+echo "$out"
+grep -Eq "^18092/tcp +open +public-web" <<<"$out" || fail "the open port is not shown as open"
+grep -Eq "^18093/tcp +closed +public-web" <<<"$out" || fail "the closed port is not shown as closed"
+"$berth" down public
 
 say "export prints the project as berth.yml, and new writes one"
 "$berth" export fromcompose | grep -q "WHOAMI_NAME: composed" || fail "export lacks the env"

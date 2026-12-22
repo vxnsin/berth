@@ -193,11 +193,13 @@ pub fn up(client: &Client, args: &[String]) -> Out {
         apps: Vec<crate::AppView>,
     }
     if let Ok(p) = client.get::<Deployed>(&format!("/api/projects/{}", file.name)) {
-        for a in p.apps {
+        for a in &p.apps {
             for url in a.addresses() {
                 println!("  {url}");
             }
         }
+        let names: Vec<String> = p.apps.into_iter().map(|a| a.name).collect();
+        crate::ports::warn(client, &names);
     }
     Ok(())
 }

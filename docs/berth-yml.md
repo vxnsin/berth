@@ -49,6 +49,7 @@ Every service has either `image` or `build`.
 | `expose` | `local` (default) publishes `port` on `127.0.0.1`. `lan` does the same and gives the service a name in the local network, see below. `internal` publishes nothing; other services of the project still reach it |
 | `host_port` | port on `127.0.0.1` for a `local` service. Without it berth picks a free one from 20000 up, which can change with a deploy. A fixed port means a short break on every deploy, since the old container has to leave it first |
 | `ports` | more ports to publish, for anything that is not a website: `[1935, "5060:5060/udp"]`, see below |
+| `public` | `true` when `ports` should be reachable from the internet; berth then tests them from outside |
 | `domains` | host names the proxy forwards to this service, like `[notes.example.com]`, see below. Needs `port` and `expose: local` or `lan` |
 | `redirects` | host names that send visitors to the first of `domains`, like `[www.notes.example.com]` |
 | `path` | serves a path like `/api` under the names of the project's main service, see below. `strip_path: true` removes it before the service sees the request |
@@ -105,6 +106,8 @@ services:
 An entry is `<host port>:<container port>`, or one number for both, with `/udp` for UDP. **These ports are open to every device that reaches the machine**, whatever `expose` says and whether or not `berth lan` is on. Docker opens them past firewalls such as ufw. Put `127.0.0.1:` in front to keep one on the machine itself. The proxy, `login` and certificates do not cover them.
 
 A host port belongs to one service on the whole harbor. A service with `ports` has a short break on every deploy, since the old container has to leave them first. `port` may be left out for a service that has only `ports`; `expose: internal` and `ports` exclude each other.
+
+With `public: true` berth tests from the internet whether the TCP ports are open and says what to forward in the router when one is closed. It opens nothing itself. The README describes [the check](../README.md#ports-in-your-router).
 
 ## Paths, login and headers
 

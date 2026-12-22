@@ -20,6 +20,7 @@ use crate::certs::Certs;
 use crate::dns::{Dns, DnsView};
 use crate::engine::{AppInput, Engine, EngineError, Event, RunState};
 use crate::lan::{Lan, LanView};
+use crate::outside::{Outside, OutsideView};
 use crate::store::{Desired, Store};
 use crate::update::{UpdateView, Updater};
 
@@ -31,6 +32,7 @@ pub struct Ctx {
     pub certs: Arc<Certs>,
     pub dns: Arc<Dns>,
     pub updater: Arc<Updater>,
+    pub outside: Arc<Outside>,
     pub lan: Arc<Lan>,
     pub throttle: Throttle,
 }
@@ -83,6 +85,8 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/domains/{domain}/retry", post(retry_domain))
         .route("/api/domains/{domain}/replace", post(replace_record))
         .route("/api/dns", get(dns))
+        .route("/api/ports", get(ports))
+        .route("/api/ports/check", post(check_ports))
         .route("/api/update", get(update).post(start_update))
         .route("/api/update/check", post(check_update))
         .route("/api/dns/vercel", put(connect_dns).delete(disconnect_dns))
@@ -227,6 +231,19 @@ fn bad(e: String) -> Failure {
 async fn dns(State(ctx): S, p: Principal) -> Result<Json<DnsView>, Failure> {
     p.require(Perm::Read)?;
     Ok(Json(ctx.dns.view()?))
+}
+
+async fn ports(State(ctx): S, p: Principal) -> Result<Json<OutsideView>, Failure> {
+    p.require(Perm::Read)?;
+    Ok(Json(ctx.outside.view()?))
+}
+
+async fn check_ports(State(ctx): S, p: Principal) -> Result<Json<OutsideView>, Failure> {
+    p.require(Perm::Deploy)?;
+    ctx.outside
+        .check()
+        .map_err(|e| Failure(StatusCode::CONFLICT, e))?;
+    Ok(Json(ctx.outside.view()?))
 }
 
 async fn update(State(ctx): S, p: Principal) -> Result<Json<UpdateView>, Failure> {

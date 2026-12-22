@@ -1,5 +1,6 @@
 //! HTTPS requests berthd makes itself.
 
+use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -12,12 +13,24 @@ use hyper_util::rt::TokioExecutor;
 pub type Http = Client<HttpsConnector<HttpConnector>, Body>;
 
 pub fn client() -> Result<Http, String> {
+    over(HttpConnector::new())
+}
+
+/// IPv4 only: with IPv6 there is no router in between that forwards ports.
+pub fn client_v4() -> Result<Http, String> {
+    let mut http = HttpConnector::new();
+    http.set_local_address(Some(Ipv4Addr::UNSPECIFIED.into()));
+    over(http)
+}
+
+fn over(mut http: HttpConnector) -> Result<Http, String> {
+    http.enforce_http(false);
     let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_provider_and_platform_verifier(crate::certs::provider())
         .map_err(|e| e.to_string())?
         .https_or_http()
         .enable_http1()
-        .build();
+        .wrap_connector(http);
     Ok(Client::builder(TokioExecutor::new()).build(https))
 }
 

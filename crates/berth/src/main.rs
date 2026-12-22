@@ -13,6 +13,7 @@ mod config;
 mod context;
 mod dns;
 mod import;
+mod ports;
 mod project;
 mod update;
 
@@ -141,6 +142,7 @@ fn main() -> ExitCode {
         Some("down") => project::down(&client, &rest),
         Some("secrets") => project::secrets(&client, &rest),
         Some("domains") => domains(&client, &rest),
+        Some("ports") => ports::ports(&client, &rest),
         Some("dns") => dns::dns(&client, &rest),
         Some("update") => update::update(&client, &rest),
         Some("lan") => lan(&client, &rest),
@@ -191,6 +193,7 @@ fn usage() -> String {
            down <project> [--volumes]   remove a project's apps, and its volumes if asked\n  \
            secrets <project>            list secret names; set <project> <KEY>, rm <project> <KEY>\n  \
            lan [on|off] [--name <name>] open dashboard and apps to the local network as berth.local\n  \
+           ports [check]                whether the internet reaches the ports it should\n  \
            domains [retry <domain>]     domains with DNS and certificate, or try one again now\n  \
            dns [connect|disconnect]     let berth set DNS records in a Vercel account:\n               \
            address <ip>, auto <zone> on|off, replace <domain>\n  \

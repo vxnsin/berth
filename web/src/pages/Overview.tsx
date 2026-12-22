@@ -4,6 +4,7 @@ import { useMe } from "../auth";
 import { Mosaic } from "../Mosaic";
 import { Link } from "../router";
 import { Box, Status, duration } from "../ui";
+import { Ports } from "./Ports";
 import { Update } from "./Update";
 
 function AppRow({ a, child }: { a: App; child?: boolean }) {
@@ -153,6 +154,7 @@ export function Overview() {
       </section>
 
       <Update admin={can("admin")} />
+      <Ports onlyClosed />
 
       <div className="grid2">
         <Box title="berthd" className="a-scan">

@@ -38,6 +38,7 @@ fn app_from(peer: [u8; 4]) -> Router {
         certs: crate::certs::tests::open(&store, &crate::vault::Vault::ephemeral()),
         dns: crate::dns::tests::open(&store),
         updater: crate::update::tests::open(&store),
+        outside: crate::outside::tests::open(&store),
         lan: crate::lan::Lan::open(store.clone()).unwrap(),
         store,
         throttle: Default::default(),

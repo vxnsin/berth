@@ -1273,6 +1273,7 @@ impl<R: Runtime> Engine<R> {
                     headers: s.headers.clone(),
                     fixed_port: s.host_port.is_some(),
                     ports: s.ports.clone(),
+                    public: s.public,
                     pin: None,
                 },
             };

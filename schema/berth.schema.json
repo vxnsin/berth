@@ -100,6 +100,11 @@
             ]
           }
         },
+        "public": {
+          "description": "The `ports` should be reachable from the internet. berth tests that from outside and says what to forward in the router when one is closed.",
+          "type": "boolean",
+          "default": false
+        },
         "expose": {
           "description": "local: published on 127.0.0.1. lan: also reachable from the local network by name once `berth lan on` is set. internal: only other services of this project reach it, by service name.",
           "enum": ["local", "lan", "internal"],

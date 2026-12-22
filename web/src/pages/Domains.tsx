@@ -4,6 +4,7 @@ import { useMe } from "../auth";
 import { Link } from "../router";
 import { Box, until } from "../ui";
 import { Feedback, useAction } from "./Account";
+import { Ports } from "./Ports";
 
 const HTTPS: Record<Domain["https"], string> = {
   off: "http only",
@@ -253,6 +254,8 @@ export function Domains() {
           </table>
         )}
       </Box>
+
+      <Ports />
 
       <Box
         title="vercel"

@@ -36,6 +36,9 @@ pub struct Service {
     /// Published as they are, without the proxy, and open to other devices.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<Port>,
+    /// `ports` should be reachable from the internet, so berth checks that they are.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub public: bool,
     #[serde(default, skip_serializing_if = "Expose::is_local")]
     pub expose: Expose,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -532,6 +535,16 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
                 "an internal service publishes no ports",
             );
         }
+        if s.public
+            && s.ports
+                .iter()
+                .all(|p| p.ip.is_some_and(|ip| ip.is_loopback()))
+        {
+            c.at(
+                &["services", k, "public"],
+                "public needs ports that other devices reach",
+            );
+        }
         for p in &s.ports {
             if let Some(other) = published.insert((p.host, p.udp), k) {
                 c.at(
@@ -1010,6 +1023,13 @@ services:
         assert_eq!(p.len(), 2, "{p:?}");
         assert!(p[0].line == 10 && p[0].message == "port 1935/tcp is already used by 'a'");
         assert!(p[1].line == 14 && p[1].message.contains("publishes no ports"));
+        let p = problems(
+            "schema: 1\nname: cam\nservices:\n  a:\n    image: x\n    public: true\n    ports: ['127.0.0.1:1:1']\n",
+        );
+        assert!(
+            p[0].line == 6 && p[0].message.contains("public needs"),
+            "{p:?}"
+        );
         let p = problems("schema: 1\nname: cam\nservices:\n  a:\n    image: x\n    ports: [web]\n");
         assert!(p[0].message.contains("not a port like"), "{p:?}");
     }
