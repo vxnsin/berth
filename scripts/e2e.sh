@@ -31,6 +31,8 @@ if [ -n "${CI:-}" ]; then
 fi
 
 cleanup() {
+  docker rm -f berth-lantest-web berth-lantest-hidden >/dev/null 2>&1 || true
+  docker network rm berth-lantest >/dev/null 2>&1 || true
   docker rm -f e2e-pebble e2e-pebble-files berth-secure-web >/dev/null 2>&1 || true
   docker network rm berth-secure >/dev/null 2>&1 || true
   pkill -f "$bin/berthd" || true
@@ -257,5 +259,40 @@ YML
   "$berth" domains retry missing.e2e.test
   "$berth" down secure
 fi
+
+say "the local network reaches berth.local and lan apps, nothing else"
+mkdir -p "$BERTH_DATA/lan"
+cat >"$BERTH_DATA/lan/berth.yml" <<YML
+schema: 1
+name: lantest
+services:
+  web:
+    image: traefik/whoami
+    port: 80
+    expose: lan
+  hidden:
+    image: traefik/whoami
+    port: 80
+YML
+"$berth" up "$BERTH_DATA/lan"
+"$berth" lan | grep -q closed || fail "the network is open without being asked"
+"$berth" lan on --name e2eharbor
+ip=$("$berth" lan | awk '/address/ {print $2}' | tr -d ,)
+lan() { curl -s -o /dev/null -w '%{http_code}' -H "Host: $1" "http://$ip:18100/"; }
+[ "$(lan e2eharbor.local)" = 200 ] || fail "no dashboard at e2eharbor.local"
+[ "$(lan lantest-web-e2eharbor.local)" = 200 ] || fail "the lan app does not answer"
+[ "$(lan lantest-hidden-e2eharbor.local)" = 404 ] || fail "a local app is open to the network"
+[ "$(lan lantest-hidden.localhost)" = 404 ] || fail ".localhost names are open to the network"
+[ "$(lan berth.localhost)" = 404 ] || fail "berth.localhost is open to the network"
+"$berth" lan | grep -q "http://lantest-web-e2eharbor.local:18100" || fail "berth lan does not show the lan address"
+mdns="$(dirname "$0")/mdns.mjs"
+node "$mdns" ask lantest-web-e2eharbor.local "$ip" || fail "mDNS does not answer"
+node "$mdns" own taken.local "$ip" &
+sleep 0.5
+"$berth" lan on --name taken | tee /dev/stderr | grep -q "http://taken-2.local" || fail "the taken name is used anyway"
+"$berth" lan off
+sleep 1
+[ "$(lan e2eharbor.local || true)" = 000 ] || fail "still open after lan off"
+"$berth" down lantest
 
 say "ok"

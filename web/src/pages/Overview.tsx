@@ -50,6 +50,80 @@ function ProjectRows({ name, apps }: { name: string; apps: App[] }) {
   );
 }
 
+function Network({ canChange }: { canChange: boolean }) {
+  const lan = useLive(api.lan, 15_000);
+  const [name, setName] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const l = lan.data;
+  if (!l) return null;
+  const typed = name ?? l.name;
+  const save = async (on: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.setLan({ on, name: typed });
+      setName(null);
+      await lan.refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Box title="local network" className="a-scan" right={<span className={l.url ? "ok" : "d"}>{l.on ? "open" : "closed"}</span>}>
+      <dl className="kv">
+        {l.on ? (
+          <div>
+            <dt>address</dt>
+            <dd>
+              {l.url && (
+                <a href={l.url} className="p">
+                  {l.url}
+                </a>
+              )}{" "}
+              <span className="d">{l.addresses.join(", ")}</span>
+              {l.renamed && <div className="r">another machine here is already {l.name}.local, choose a different name</div>}
+              {l.error && <div className="r wrap">{l.error}</div>}
+            </dd>
+          </div>
+        ) : (
+          <div>
+            <dt>address</dt>
+            <dd className="d">only this machine reaches the dashboard and the apps by name</dd>
+          </div>
+        )}
+      </dl>
+      {canChange && (
+        <form
+          className="form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            save(true);
+          }}
+        >
+          <label>
+            <span>name, like berth for berth.local, or a name your router resolves</span>
+            <input value={typed} onChange={(e) => setName(e.target.value)} spellCheck={false} required />
+          </label>
+          {error && <div className="r">{error}</div>}
+          <div className="actions">
+            <button className="btn" disabled={busy || (l.on && typed === l.name)}>
+              {l.on ? "rename" : "open to the network"}
+            </button>
+            {l.on && (
+              <button type="button" className="btn" disabled={busy} onClick={() => save(false)}>
+                close
+              </button>
+            )}
+          </div>
+        </form>
+      )}
+    </Box>
+  );
+}
+
 export function Overview() {
   const { can } = useMe();
   const health = useLive(api.health, 15_000);
@@ -215,6 +289,8 @@ export function Overview() {
           </table>
         )}
       </Box>
+
+      <Network canChange={can("admin")} />
     </>
   );
 }

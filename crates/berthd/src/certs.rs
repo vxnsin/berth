@@ -152,7 +152,7 @@ impl Store {
         Ok(())
     }
 
-    fn setting(&self, key: &str) -> rusqlite::Result<Option<Vec<u8>>> {
+    pub fn setting(&self, key: &str) -> rusqlite::Result<Option<Vec<u8>>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
             r.get(0)
@@ -160,7 +160,7 @@ impl Store {
         .optional()
     }
 
-    fn put_setting(&self, key: &str, value: &[u8]) -> rusqlite::Result<()> {
+    pub fn put_setting(&self, key: &str, value: &[u8]) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
@@ -797,7 +797,7 @@ pub mod tests {
             ..Default::default()
         };
         app.extra.domains = vec!["localhost.test".into(), "new.test".into()];
-        let views = certs.domains(&Routes::build(&[app])).await.unwrap();
+        let views = certs.domains(&Routes::build(&[app], None)).await.unwrap();
         assert_eq!(views[0].https, HttpsState::Valid);
         assert_eq!(views[0].error.as_deref(), Some("no luck"));
         assert_eq!(views[1].https, HttpsState::Waiting);

@@ -36,6 +36,7 @@ fn app_from(peer: [u8; 4]) -> Router {
         started: Instant::now(),
         data_dir: "data".into(),
         certs: crate::certs::tests::open(&store, &crate::vault::Vault::ephemeral()),
+        lan: crate::lan::Lan::open(store.clone()).unwrap(),
         store,
         throttle: Default::default(),
     });
@@ -697,4 +698,21 @@ async fn removing_services_needs_the_delete_scope() {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn only_admins_open_the_network() {
+    let app = app();
+    let owner = setup_owner(&app).await;
+    let viewer = invite_and_join(&app, &owner, "viewer", "viewer@berth.test").await;
+    let on = |name: &str| Some(json!({ "on": true, "name": name }));
+
+    let (status, body, _) = call(&app, "GET", "/api/lan", None, Auth::Cookie(&viewer)).await;
+    assert_eq!((status, &body["on"]), (StatusCode::OK, &json!(false)));
+    let (status, _, _) = call(&app, "PUT", "/api/lan", on("berth"), Auth::Cookie(&viewer)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = call(&app, "PUT", "/api/lan", on("a b"), Auth::Bearer(&owner)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body, _) = call(&app, "PUT", "/api/lan", on("hafen"), Auth::Bearer(&owner)).await;
+    assert_eq!((status, &body["name"]), (StatusCode::OK, &json!("hafen")));
 }

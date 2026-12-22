@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 
 use crate::certs::Certs;
 use crate::edge::Routes;
+use crate::lan::Lan;
 use crate::store::{App, Desired, Extra, Project, Store, now};
 use crate::vault::Vault;
 
@@ -162,6 +163,7 @@ pub struct Engine<R: Runtime> {
     /// Port of the proxy, 0 while it is off.
     edge_port: AtomicU16,
     certs: OnceLock<Arc<Certs>>,
+    lan: OnceLock<Arc<Lan>>,
     /// Built on demand and dropped whenever apps change.
     routes: Mutex<Option<Arc<Routes>>>,
 }
@@ -243,7 +245,11 @@ pub fn spec_for(app: &App, revs: &BTreeMap<String, String>) -> ContainerSpec {
             app.extra.volumes,
             app.extra.memory,
             app.extra.cpus,
-            app.expose,
+            // The container is the same either way, so `lan` must not recreate it.
+            match app.expose {
+                Expose::Lan => Expose::Local,
+                e => e,
+            },
         ));
     }
     let labels = BTreeMap::from([
@@ -341,6 +347,7 @@ impl<R: Runtime> Engine<R> {
             settle: Duration::from_secs(2),
             edge_port: AtomicU16::new(0),
             certs: OnceLock::new(),
+            lan: OnceLock::new(),
             routes: Mutex::new(None),
         }
     }
@@ -351,6 +358,10 @@ impl<R: Runtime> Engine<R> {
 
     pub fn set_certs(&self, certs: Arc<Certs>) {
         let _ = self.certs.set(certs);
+    }
+
+    pub fn set_lan(&self, lan: Arc<Lan>) {
+        let _ = self.lan.set(lan);
     }
 
     /// Tells dashboards to load the apps again.
@@ -369,7 +380,7 @@ impl<R: Runtime> Engine<R> {
         }
         match self.store.list() {
             Ok(apps) => {
-                let r = Arc::new(Routes::build(&apps));
+                let r = Arc::new(Routes::build(&apps, self.lan.get().and_then(|l| l.names())));
                 *cached = Some(r.clone());
                 r
             }
@@ -928,7 +939,7 @@ impl<R: Runtime> Engine<R> {
             let s = &file.services[svc];
             let app_name = app_name(name, svc);
             let old = existing.get(&app_name);
-            let port_for_host = s.port.filter(|_| s.expose == Expose::Local);
+            let port_for_host = s.port.filter(|_| s.expose.published());
             let host_port =
                 self.host_port_for(&app_name, port_for_host, s.host_port, old, &reserved)?;
             reserved.extend(host_port);
@@ -1637,6 +1648,7 @@ fn view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edge::Reach;
     use berth_runtime::{LogStreamBox, RuntimeInfo};
 
     #[derive(Default)]
@@ -2217,10 +2229,20 @@ services:
         assert!(matches!(up("two"), Err(EngineError::Conflict(_))));
 
         let id = e.set_desired("web", Desired::Stopped).unwrap();
-        assert!(!e.routes().find("web.localhost", true).unwrap().running);
+        assert!(
+            !e.routes()
+                .find("web.localhost", Reach::Here)
+                .unwrap()
+                .running
+        );
         wait(&e, id).await;
         e.restart("web").unwrap();
-        assert!(e.routes().find("web.localhost", true).unwrap().running);
+        assert!(
+            e.routes()
+                .find("web.localhost", Reach::Here)
+                .unwrap()
+                .running
+        );
     }
 
     #[tokio::test]

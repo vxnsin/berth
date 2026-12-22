@@ -25,6 +25,7 @@ struct Health {
     version: String,
     data_dir: Option<String>,
     edge: Option<String>,
+    lan: Option<String>,
     runtime: RuntimeHealth,
 }
 
@@ -45,6 +46,8 @@ struct AppView {
     url: Option<String>,
     #[serde(default)]
     urls: Vec<String>,
+    #[serde(default)]
+    expose: String,
 }
 
 impl AppView {
@@ -131,6 +134,7 @@ fn main() -> ExitCode {
         Some("down") => project::down(&client, &rest),
         Some("secrets") => project::secrets(&client, &rest),
         Some("domains") => domains(&client, &rest),
+        Some("lan") => lan(&client, &rest),
         Some("deploy") => deploy(&client, &rest),
         Some("ls" | "apps") => list(&client),
         Some(a @ ("start" | "stop" | "restart")) => action(&client, a, &rest),
@@ -173,6 +177,7 @@ fn usage() -> String {
            export <name> [-o file]      print the berth.yml of a project or app\n  \
            down <project> [--volumes]   remove a project's apps, and its volumes if asked\n  \
            secrets <project>            list secret names; set <project> <KEY>, rm <project> <KEY>\n  \
+           lan [on|off] [--name <name>] open dashboard and apps to the local network as berth.local\n  \
            domains [retry <domain>]     domains with DNS and certificate, or try one again now\n  \
            tokens [ls|create|rm]        API tokens: create <name> --scope deploy --expires 30d\n  \
            users [ls|role|rm]           accounts on this harbor (admins)\n  \
@@ -200,6 +205,9 @@ fn print_health(h: &Health, client: &Client) {
     match &h.edge {
         Some(url) => row("proxy", url, "ok"),
         None => row("proxy", "off, apps answer on their ports", "-"),
+    }
+    if let Some(url) = &h.lan {
+        row("lan", url, "ok");
     }
     if h.runtime.ok {
         let v = format!(
@@ -459,6 +467,70 @@ fn list(client: &Client) -> Out {
         );
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct Lan {
+    on: bool,
+    name: String,
+    url: Option<String>,
+    addresses: Vec<String>,
+    renamed: bool,
+    error: Option<String>,
+}
+
+fn lan(client: &Client, args: &[String]) -> Out {
+    let usage = || Fail("usage: berth lan [on [--name <name>] | off]".into());
+    let get = || api(client, client.get::<Lan>("/api/lan"));
+    let l = match args {
+        [] => get()?,
+        [cmd] if cmd == "off" => api(client, client.put("/api/lan", &json!({ "on": false })))?,
+        [cmd, rest @ ..] if cmd == "on" => {
+            let name = match rest {
+                [] => None,
+                [flag, name] if flag == "--name" => Some(name),
+                _ => return Err(usage()),
+            };
+            let _: Lan = api(
+                client,
+                client.put("/api/lan", &json!({ "on": true, "name": name })),
+            )?;
+            // Another machine with the same name answers within a second.
+            sleep(Duration::from_secs(2));
+            get()?
+        }
+        _ => return Err(usage()),
+    };
+    let apps: Vec<AppView> = api(client, client.get("/api/apps"))?;
+    if !l.on {
+        println!("  closed to the local network; open it with `berth lan on`");
+        return Ok(());
+    }
+    if let Some(url) = &l.url {
+        println!("  dashboard  {url}");
+        println!("  address    {}", l.addresses.join(", "));
+        let host = url.split_once("://").map_or("", |(_, h)| h);
+        let mut none = true;
+        for a in apps.iter().filter(|a| a.expose == "lan") {
+            for u in a.urls.iter().filter(|u| u.ends_with(host)) {
+                println!("  {:<10} {u}", if none { "apps" } else { "" });
+                none = false;
+            }
+        }
+        if none {
+            println!("  apps       none; a service joins with expose: lan in berth.yml");
+        }
+    }
+    if l.renamed {
+        println!(
+            "\n  another machine here is already {0}.local; choose a name with `berth lan on --name <name>`",
+            l.name
+        );
+    }
+    match l.error {
+        Some(e) => Err(Fail(e)),
+        None => Ok(()),
+    }
 }
 
 #[derive(Deserialize)]

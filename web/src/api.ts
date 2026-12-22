@@ -6,6 +6,7 @@ export type Health = {
   uptime_secs: number;
   data_dir: string;
   edge?: string;
+  lan?: string;
   runtime: { driver: string; ok: boolean; version?: string; os?: string; error?: string };
 };
 
@@ -24,7 +25,7 @@ export type App = {
   urls: string[];
   project: string | null;
   service: string | null;
-  expose: "local" | "internal";
+  expose: "local" | "lan" | "internal";
   command?: string[];
   volumes: Record<string, string>;
   secrets: string[];
@@ -36,7 +37,20 @@ export type App = {
 };
 
 /** The app's address by name, or its port on this machine while the proxy is off. */
-export const addressOf = (a: App) => a.urls[0] ?? a.url;
+export const addressOf = (a: App) => {
+  const here = /(^|\.)localhost$|^127\./.test(location.hostname);
+  // On another device the .localhost names would point at that device.
+  return here ? (a.urls[0] ?? a.url) : (a.urls.find((u) => !new URL(u).hostname.endsWith(".localhost")) ?? null);
+};
+
+export type Lan = {
+  on: boolean;
+  name: string;
+  url: string | null;
+  addresses: string[];
+  renamed: boolean;
+  error: string | null;
+};
 
 export type Project = {
   name: string;
@@ -153,6 +167,8 @@ export const api = {
     if (!res.ok) throw new ApiError(`berthd answered ${res.status}`, res.status);
     return res.text();
   },
+  lan: () => call<Lan>("GET", "/api/lan"),
+  setLan: (b: { on: boolean; name?: string }) => call<Lan>("PUT", "/api/lan", b),
   domains: () => call<Domain[]>("GET", "/api/domains"),
   retryDomain: (domain: string) => call<null>("POST", `/api/domains/${encodeURIComponent(domain)}/retry`),
   projects: () => call<Project[]>("GET", "/api/projects"),

@@ -18,7 +18,9 @@ futures-util = "0.3"
 hmac = "0.12"
 hyper = "1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+if-addrs = "0.15"
 instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "ring"] }
+mdns-sd = { version = "0.23", default-features = false, features = ["async"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 rusqlite = { version = "0.37", features = ["bundled"] }

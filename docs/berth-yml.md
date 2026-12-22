@@ -46,13 +46,13 @@ Every service has either `image` or `build`.
 | `build` | folder with a Dockerfile, relative to berth.yml, like `.` or `./api`. As a map: `context`, `dockerfile` (default `Dockerfile`) and `args` for build arguments |
 | `command` | replaces the image's command. A list runs as is, a string runs through `/bin/sh -c` |
 | `port` | port the container listens on |
-| `expose` | `local` (default) publishes `port` on `127.0.0.1`. `internal` publishes nothing; other services of the project still reach it |
+| `expose` | `local` (default) publishes `port` on `127.0.0.1`. `lan` does the same and gives the service a name in the local network, see below. `internal` publishes nothing; other services of the project still reach it |
 | `host_port` | port on `127.0.0.1` for a `local` service. Without it berth picks a free one from 20000 up and keeps it |
-| `domains` | host names the proxy forwards to this service, like `[notes.example.com]`, see below. Needs `port` and `expose: local` |
+| `domains` | host names the proxy forwards to this service, like `[notes.example.com]`, see below. Needs `port` and `expose: local` or `lan` |
 | `env` | environment variables. Numbers and `true`/`false` need no quotes |
 | `secrets` | names of variables whose values are stored encrypted in berthd, see below |
 | `volumes` | named volumes and the absolute path each is mounted at |
-| `health` | `http` is a path; the deploy only counts as done once it answers with 2xx or 3xx. `timeout` in seconds, default 30. Needs `port` and `expose: local` |
+| `health` | `http` is a path; the deploy only counts as done once it answers with 2xx or 3xx. `timeout` in seconds, default 30. Needs `port` and `expose: local` or `lan` |
 | `depends_on` | services that are deployed first |
 | `resources` | `memory` like `256m` or `1g`, at least `6m`; `cpus` like `0.5` or `2` |
 
@@ -71,6 +71,8 @@ services:
     port: 8080
     domains: [notes.example.com, www.notes.example.com]
 ```
+
+With `expose: lan` other devices in your network reach the service at `http://<project>-<service>-berth.local`, and the main service at `http://<project>-berth.local`. This starts once `berth lan on` has opened the harbor to the network. `berth` in these names is the harbor's name and changes with it. Switching between `local` and `lan` does not restart the container.
 
 `domains` adds names of your own. Point their DNS records at the machine and let the proxy listen on a public address (`berthd --edge 0.0.0.0:80`). A domain belongs to one service on the whole harbor. Changing `domains` does not restart the container.
 

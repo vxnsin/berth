@@ -18,6 +18,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::auth::{MaybePrincipal, Perm, Principal, Throttle};
 use crate::certs::Certs;
 use crate::engine::{AppInput, Engine, EngineError, Event};
+use crate::lan::{Lan, LanView};
 use crate::store::{Desired, Store};
 
 pub struct Ctx {
@@ -26,6 +27,7 @@ pub struct Ctx {
     pub data_dir: PathBuf,
     pub store: Store,
     pub certs: Arc<Certs>,
+    pub lan: Arc<Lan>,
     pub throttle: Throttle,
 }
 
@@ -70,6 +72,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/apps/{name}/logs", get(logs))
         .route("/api/apps/{name}/export", get(export_app))
         .route("/api/apps/{name}/{action}", post(action))
+        .route("/api/lan", get(lan).put(set_lan))
         .route("/api/domains", get(domains))
         .route("/api/domains/{domain}/retry", post(retry_domain))
         .route("/api/jobs", get(list_jobs))
@@ -98,6 +101,9 @@ struct Health {
     /// Address of the dashboard through the proxy; missing while the proxy is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     edge: Option<String>,
+    /// Address of the dashboard in the local network.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lan: Option<String>,
     runtime: RuntimeHealth,
 }
 
@@ -136,8 +142,37 @@ async fn health(State(ctx): S, MaybePrincipal(p): MaybePrincipal) -> Json<Health
             .engine
             .edge_port()
             .map(|port| crate::edge::url(crate::edge::DASHBOARD_HOST, port)),
+        lan: ctx.lan.view(ctx.engine.edge_port()).url,
         runtime,
     })
+}
+
+async fn lan(State(ctx): S, p: Principal) -> Result<Json<LanView>, Failure> {
+    p.require(Perm::Read)?;
+    Ok(Json(ctx.lan.view(ctx.engine.edge_port())))
+}
+
+#[derive(Deserialize)]
+struct LanInput {
+    on: bool,
+    name: Option<String>,
+}
+
+async fn set_lan(
+    State(ctx): S,
+    p: Principal,
+    body: Result<Json<LanInput>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<LanView>, Failure> {
+    p.require(Perm::Admin)?;
+    let Json(input) = body.map_err(|e| Failure(StatusCode::BAD_REQUEST, e.body_text()))?;
+    ctx.lan
+        .set(input.on, input.name.as_deref())?
+        .map_err(|e| Failure(StatusCode::BAD_REQUEST, e))?;
+    ctx.engine.changed();
+    let view = ctx.lan.view(ctx.engine.edge_port());
+    let action = if view.on { "lan.on" } else { "lan.off" };
+    p.audit(&ctx.store, action, &view.name, "");
+    Ok(Json(view))
 }
 
 async fn domains(State(ctx): S, p: Principal) -> Result<Response, Failure> {

@@ -22,6 +22,7 @@ mod certs;
 mod crypto;
 mod edge;
 mod engine;
+mod lan;
 mod projects_api;
 mod store;
 mod vault;
@@ -99,6 +100,14 @@ async fn main() -> ExitCode {
     };
     let engine = Arc::new(engine::Engine::new(Docker::connect(), store.clone(), vault));
     engine.set_certs(certs.clone());
+    let lan = match lan::Lan::open(store.clone()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("berthd: cannot read the network settings: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    engine.set_lan(lan.clone());
 
     let bg = engine.clone();
     tokio::spawn(async move {
@@ -135,6 +144,7 @@ async fn main() -> ExitCode {
         data_dir: opts.data_dir.clone(),
         store,
         certs: certs.clone(),
+        lan: lan.clone(),
         throttle: auth::Throttle::default(),
     });
     let app = api::router(ctx).fallback(dashboard);
@@ -151,12 +161,14 @@ async fn main() -> ExitCode {
         }
     };
     println!("berthd {VERSION} listening on http://{}", opts.listen);
+    let mut edge_addr = None;
     match open_edge(&opts.edge).await {
         Ok(listeners) => {
             let http = proxy(false);
             for (i, l) in listeners.into_iter().enumerate() {
                 if let (0, Ok(addr)) = (i, l.local_addr()) {
                     engine.set_edge_port(addr.port());
+                    edge_addr = Some(addr);
                     println!(
                         "berthd proxy on {addr}, dashboard at {}",
                         edge::url(edge::DASHBOARD_HOST, addr.port())
@@ -179,6 +191,7 @@ async fn main() -> ExitCode {
             }
         }
     }
+    tokio::spawn(lan.clone().run(engine.clone(), proxy(false), edge_addr));
     if let Some(tls) = &opts.tls {
         let listener = match TcpListener::bind(tls.listen).await {
             Ok(l) => certs::TlsListener::new(l, certs.clone()),
@@ -232,6 +245,7 @@ async fn main() -> ExitCode {
         eprintln!("berthd: {e}");
         return ExitCode::FAILURE;
     }
+    lan.close().await;
     ExitCode::SUCCESS
 }
 

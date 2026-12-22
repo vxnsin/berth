@@ -120,6 +120,20 @@ A folder with a compose.yml or werft.yml needs no berth.yml: `berth up` translat
 
 `berthd` has a built-in proxy. An app deployed as `blog` opens at `http://blog.localhost`, the project `notes` at `http://notes.localhost` and the dashboard at `http://berth.localhost`. Browsers resolve `*.localhost` on their own, so this works without DNS or a hosts file. When port 80 is taken or needs root, the proxy uses 7080 and the addresses carry that port. `berth ls` and the dashboard show the exact address, and the direct one on `127.0.0.1:<host port>` keeps working.
 
+To use berth from your phone or another computer in the same network, open it with `berth lan on` or in the dashboard:
+
+```console
+$ berth lan on
+  dashboard  http://berth.local
+  address    192.168.1.20
+  apps       http://notes-berth.local
+             http://notes-web-berth.local
+```
+
+berthd announces the name over mDNS itself, so there is nothing to install. `--name hafen` turns it into `hafen.local`, and a full name such as `berth.home.arpa` works when your router resolves it, with apps below it like `notes.berth.home.arpa`. If another machine already is `berth.local`, berthd takes `berth-2.local` and says so. A service gets a name in the network, like `notes-berth.local`, once its berth.yml says `expose: lan`.
+
+While the network is open, berthd listens on the machine's private addresses only, never on a public one. VPN tunnels and Docker's own networks are left out. The connection is plain HTTP, so open it only in a network you trust. The first account can still only be created on the machine itself. Windows may ask once whether berthd may accept connections, and some Linux firewalls need the proxy's port and UDP 5353 opened.
+
 Services in berth.yml can list their own `domains`, such as `notes.example.com`. To serve them to other machines, start the proxy on a public address. With an email address it also gets certificates from Let's Encrypt:
 
 ```sh
@@ -128,7 +142,7 @@ berthd --edge 0.0.0.0:80 --acme-email you@example.com
 
 The email address is your contact at Let's Encrypt, and passing it accepts their [terms of service](https://letsencrypt.org/repository/). Every domain then gets its own certificate, HTTPS runs on port 443 and HTTP requests are redirected there. For this to work, the domain's DNS record has to point at the machine, and ports 80 and 443 have to be reachable from the internet. berthd renews a certificate in the last third of its lifetime. If a renewal fails, the old one stays in use and berthd tries again later. `berth domains` and the app's page in the dashboard show what a name resolves to, when its certificate ends and the CA's error if there is one.
 
-The `.localhost` names and the dashboard still answer only on the machine itself. WebSockets and streamed responses pass through.
+The `.localhost` names still answer only on the machine itself, and the dashboard only there and in the opened local network. WebSockets and streamed responses pass through.
 
 You can also keep a TLS proxy of your own in front of berth, on the same machine. Its `X-Forwarded-Proto` reaches the app. Have it send `X-Forwarded-For` (Caddy and Traefik do, nginx needs `proxy_set_header`): berth uses that header to keep the `.localhost` names and the dashboard closed to visitors who come through it.
 
@@ -169,6 +183,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth export <name>` | print the berth.yml of a project or app, `-o <file>` to save it |
 | `berth down <project>` | remove a project's apps and network, `--volumes` for its volumes too |
 | `berth secrets <project>` | names of a project's secrets. `set <project> <KEY>` asks for the value or reads it from stdin (`--value <v>` also works), `rm <project> <KEY>` |
+| `berth lan` | whether the local network reaches the dashboard and apps. `on` opens it (`--name <name>` for another name than berth.local), `off` closes it |
 | `berth domains` | domains with their app, certificate and what they resolve to. `retry <domain>` does not wait for the next attempt after a failure |
 | `berth start`, `stop`, `restart <name>` | change whether an app runs |
 | `berth rm <name>` | delete an app and its container |
@@ -228,6 +243,7 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `DELETE` | `/api/projects/{name}?volumes=true` | take a project down |
 | `GET` | `/api/secrets/{project}` | secret names, who set them and when |
 | `PUT`, `DELETE` | `/api/secrets/{project}/{key}` | `{"value"}` sets a secret, `DELETE` removes it |
+| `GET`, `PUT` | `/api/lan` | name and addresses in the local network; `{"on": true, "name": "berth"}` changes it (admins) |
 | `GET` | `/api/domains` | domains with DNS addresses, certificate state, end date and last error |
 | `POST` | `/api/domains/{domain}/retry` | try again now instead of waiting after a failure |
 | `GET` | `/api/jobs`, `/api/jobs/{id}` | recent jobs, their steps and build output |

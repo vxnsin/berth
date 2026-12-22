@@ -1,6 +1,6 @@
 //! The proxy in front of the apps: it picks one by the Host header and forwards HTTP and WebSockets.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,12 +11,14 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode, Uri, Version};
 use axum::response::{Html, IntoResponse, Redirect, Response};
+use berth_spec::Expose;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tower::ServiceExt;
 
 use crate::certs::Certs;
+use crate::lan::{Names, reach_of};
 use crate::store::{App, Desired};
 
 pub const DASHBOARD_HOST: &str = "berth.localhost";
@@ -34,6 +36,14 @@ const HOP_BY_HOP: [HeaderName; 7] = [
     HeaderName::from_static("keep-alive"),
 ];
 
+/// Where a request comes from, or how far a name is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    Here,
+    Lan,
+    Public,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Route {
     pub app: String,
@@ -41,25 +51,31 @@ pub struct Route {
     pub port: u16,
     pub running: bool,
     /// `.localhost` names answer only to this machine, whatever the proxy listens on.
-    pub local: bool,
+    pub reach: Reach,
 }
 
 #[derive(Debug, Default)]
 pub struct Routes {
     by_host: HashMap<String, Route>,
     by_app: HashMap<String, Vec<String>>,
+    /// The dashboard's name in the local network.
+    lan_dashboard: Option<String>,
 }
 
 impl Routes {
-    pub fn build(apps: &[App]) -> Routes {
-        let mut routes = Routes::default();
+    pub fn build(apps: &[App], lan: Option<Names>) -> Routes {
+        let mut routes = Routes {
+            lan_dashboard: lan.as_ref().map(|l| l.host.clone()),
+            ..Routes::default()
+        };
+        let mut in_lan: Vec<(&str, &App)> = Vec::new();
         let published: Vec<&App> = apps
             .iter()
             .filter(|a| a.port.is_some() && a.host_port.is_some())
             .collect();
         for a in &published {
             for d in &a.extra.domains {
-                routes.add(d.clone(), a, false);
+                routes.add(d.clone(), a, Reach::Public);
             }
         }
         // An app's own name wins over a project of the same name.
@@ -84,18 +100,30 @@ impl Routes {
                 _ => named("web").or_else(|| named("app")),
             };
             if let Some(a) = main {
-                routes.add(format!("{project}.localhost"), a, true);
+                routes.add(format!("{project}.localhost"), a, Reach::Here);
+                in_lan.push((project, a));
             }
         }
         for a in &published {
-            routes.add(format!("{}.localhost", a.name), a, true);
+            routes.add(format!("{}.localhost", a.name), a, Reach::Here);
+            in_lan.push((&a.name, a));
+        }
+        if let Some(lan) = lan {
+            for (name, a) in in_lan {
+                if a.expose == Expose::Lan {
+                    routes.add(lan.of(name), a, Reach::Lan);
+                }
+            }
         }
         routes
     }
 
-    fn add(&mut self, host: String, app: &App, local: bool) {
+    fn add(&mut self, host: String, app: &App, reach: Reach) {
         let Some(port) = app.host_port else { return };
-        if host == DASHBOARD_HOST || self.by_host.contains_key(&host) {
+        if host == DASHBOARD_HOST
+            || self.lan_dashboard.as_ref() == Some(&host)
+            || self.by_host.contains_key(&host)
+        {
             return;
         }
         self.by_app
@@ -109,20 +137,35 @@ impl Routes {
                 project: app.project.clone(),
                 port,
                 running: app.desired == Desired::Running,
-                local,
+                reach,
             },
         );
     }
 
-    pub fn find(&self, host: &str, from_here: bool) -> Option<&Route> {
-        self.by_host.get(host).filter(|r| from_here || !r.local)
+    pub fn find(&self, host: &str, from: Reach) -> Option<&Route> {
+        self.by_host.get(host).filter(|r| from <= r.reach)
+    }
+
+    fn is_dashboard(&self, host: &str, from: Reach) -> bool {
+        (from == Reach::Here && host == DASHBOARD_HOST)
+            || (from <= Reach::Lan && self.lan_dashboard.as_deref() == Some(host))
+    }
+
+    /// Every name to announce in the local network.
+    pub fn lan_hosts(&self) -> BTreeSet<String> {
+        self.by_host
+            .iter()
+            .filter(|(_, r)| r.reach == Reach::Lan)
+            .map(|(h, _)| h.clone())
+            .chain(self.lan_dashboard.clone())
+            .collect()
     }
 
     /// The names from `domains` in berth.yml, in no particular order.
     pub fn domains(&self) -> impl Iterator<Item = (&str, &Route)> {
         self.by_host
             .iter()
-            .filter(|(_, r)| !r.local)
+            .filter(|(_, r)| r.reach == Reach::Public)
             .map(|(h, r)| (h.as_str(), r))
     }
 
@@ -198,7 +241,7 @@ async fn handle(
 ) -> Response {
     let peer = peer.ip().to_canonical();
     let proxied = came_through_proxy(req.headers());
-    let from_here = peer.is_loopback() && !proxied;
+    let from = reach_of(peer, proxied);
     if let Some(answer) = req
         .uri()
         .path()
@@ -210,7 +253,8 @@ async fn handle(
     let Some(host) = host_of(&req) else {
         return page(StatusCode::BAD_REQUEST, "This request names no host.");
     };
-    if from_here && host == DASHBOARD_HOST {
+    let routes = (edge.routes)();
+    if routes.is_dashboard(&host, from) {
         return edge
             .dashboard
             .clone()
@@ -218,12 +262,11 @@ async fn handle(
             .await
             .unwrap_or_else(|e| match e {});
     }
-    let routes = (edge.routes)();
-    let Some(route) = routes.find(&host, from_here) else {
+    let Some(route) = routes.find(&host, from) else {
         return page(StatusCode::NOT_FOUND, "No app answers to this name.");
     };
     if !edge.secure
-        && !route.local
+        && route.reach == Reach::Public
         && !proxied
         && !req.headers().contains_key(X_FORWARDED_PROTO)
         && let Some(port) = edge.certs.https_port(&host)
@@ -412,7 +455,7 @@ mod tests {
     }
 
     async fn edge(apps: Vec<App>) -> u16 {
-        let routes = Arc::new(Routes::build(&apps));
+        let routes = Arc::new(Routes::build(&apps, None));
         let dashboard = Router::new().route("/", get(|| async { "dashboard" }));
         serve(router(move || routes.clone(), dashboard, no_certs(), false)).await
     }
@@ -441,19 +484,22 @@ mod tests {
     fn names_of_apps_and_projects() {
         let mut shop = app("shop-web", Some("shop"), 1);
         shop.extra.domains = vec!["shop.example.com".into()];
-        let r = Routes::build(&[
-            shop,
-            app("shop-admin", Some("shop"), 2),
-            app("solo-api", Some("solo"), 3),
-            app("two-a", Some("two"), 4),
-            app("two-b", Some("two"), 5),
-            app("berth", None, 6),
-            App {
-                name: "db".into(),
-                port: Some(5432),
-                ..Default::default()
-            },
-        ]);
+        let r = Routes::build(
+            &[
+                shop,
+                app("shop-admin", Some("shop"), 2),
+                app("solo-api", Some("solo"), 3),
+                app("two-a", Some("two"), 4),
+                app("two-b", Some("two"), 5),
+                app("berth", None, 6),
+                App {
+                    name: "db".into(),
+                    port: Some(5432),
+                    ..Default::default()
+                },
+            ],
+            None,
+        );
         assert_eq!(
             r.hosts("shop-web"),
             ["shop.example.com", "shop.localhost", "shop-web.localhost"]
@@ -463,18 +509,21 @@ mod tests {
             r.hosts("solo-api"),
             ["solo.localhost", "solo-api.localhost"]
         );
-        assert!(r.find("two.localhost", true).is_none());
+        assert!(r.find("two.localhost", Reach::Here).is_none());
         assert!(r.hosts("berth").is_empty());
         assert!(r.hosts("db").is_empty());
 
-        assert!(r.find("shop.localhost", false).is_none());
-        assert_eq!(r.find("shop.example.com", false).unwrap().port, 1);
+        assert!(r.find("shop.localhost", Reach::Public).is_none());
+        assert_eq!(r.find("shop.example.com", Reach::Public).unwrap().port, 1);
     }
 
     #[test]
     fn an_app_keeps_its_name_against_a_project() {
-        let r = Routes::build(&[app("shop-web", Some("shop"), 1), app("shop", None, 2)]);
-        assert_eq!(r.find("shop.localhost", true).unwrap().app, "shop");
+        let r = Routes::build(
+            &[app("shop-web", Some("shop"), 1), app("shop", None, 2)],
+            None,
+        );
+        assert_eq!(r.find("shop.localhost", Reach::Here).unwrap().app, "shop");
     }
 
     #[tokio::test]
@@ -566,6 +615,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_local_network_sees_only_lan_names() {
+        let mut notes = app("notes-web", Some("notes"), 1);
+        notes.expose = Expose::Lan;
+        let lan = crate::lan::tests::names("berth");
+        let r = Routes::build(&[notes.clone(), app("secret", None, 2)], Some(lan));
+        for host in ["notes-berth.local", "notes-web-berth.local"] {
+            assert_eq!(r.find(host, Reach::Lan).unwrap().port, 1);
+            assert!(r.find(host, Reach::Here).is_some());
+            assert!(r.find(host, Reach::Public).is_none());
+        }
+        assert!(r.find("secret-berth.local", Reach::Lan).is_none());
+        assert!(r.find("notes.localhost", Reach::Lan).is_none());
+        assert!(r.is_dashboard("berth.local", Reach::Lan));
+        assert!(!r.is_dashboard("berth.local", Reach::Public));
+        assert!(!r.is_dashboard("berth.localhost", Reach::Lan));
+        assert_eq!(r.lan_hosts().len(), 3);
+        assert_eq!(r.domains().count(), 0);
+
+        let off = Routes::build(&[notes], None);
+        assert!(off.find("notes-berth.local", Reach::Here).is_none());
+        assert!(!off.is_dashboard("berth.local", Reach::Here));
+    }
+
+    #[tokio::test]
     async fn serves_https_and_sends_http_there() {
         use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
         use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -575,7 +648,7 @@ mod tests {
         let upstream = serve(Router::new().fallback(any(proto))).await;
         let mut web = app("web", None, upstream);
         web.extra.domains = vec!["web.example.com".into()];
-        let routes = Arc::new(Routes::build(&[web]));
+        let routes = Arc::new(Routes::build(&[web], None));
         let certs = no_certs();
         let pem = crate::certs::tests::self_signed(&certs, "web.example.com", 30);
         let of = |secure| {

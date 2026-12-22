@@ -121,6 +121,8 @@ impl Command {
 pub enum Expose {
     #[default]
     Local,
+    /// Like local, and reachable from the local network by name.
+    Lan,
     Internal,
 }
 
@@ -129,18 +131,24 @@ impl Expose {
         *self == Expose::Local
     }
 
+    /// Has a host port and a name on the proxy.
+    pub fn published(self) -> bool {
+        self != Expose::Internal
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Expose::Local => "local",
+            Expose::Lan => "lan",
             Expose::Internal => "internal",
         }
     }
 
     pub fn parse(s: &str) -> Expose {
-        if s == "internal" {
-            Expose::Internal
-        } else {
-            Expose::Local
+        match s {
+            "internal" => Expose::Internal,
+            "lan" => Expose::Lan,
+            _ => Expose::Local,
         }
     }
 }
@@ -431,11 +439,14 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
                 );
             }
         }
-        if !s.domains.is_empty() && (s.port.is_none() || s.expose != Expose::Local) {
+        if !s.domains.is_empty() && (s.port.is_none() || !s.expose.published()) {
             c.at(
                 &["services", k, "domains"],
-                "domains need a port and expose: local",
+                "domains need a port and expose: local or lan",
             );
+        }
+        if s.expose == Expose::Lan && s.port.is_none() {
+            c.at(&["services", k, "expose"], "expose: lan needs a port");
         }
         for d in &s.domains {
             if !valid_domain(d) {
@@ -456,10 +467,10 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
             }
         }
         if let Some(h) = &s.health {
-            if s.port.is_none() || s.expose != Expose::Local {
+            if s.port.is_none() || !s.expose.published() {
                 c.at(
                     &["services", k, "health"],
-                    "health needs a port and expose: local",
+                    "health needs a port and expose: local or lan",
                 );
             }
             if !h.http.starts_with('/') {

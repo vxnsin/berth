@@ -90,12 +90,12 @@
           "$ref": "#/$defs/port"
         },
         "expose": {
-          "description": "local: published on 127.0.0.1. internal: only other services of this project reach it, by service name.",
-          "enum": ["local", "internal"],
+          "description": "local: published on 127.0.0.1. lan: also reachable from the local network by name once `berth lan on` is set. internal: only other services of this project reach it, by service name.",
+          "enum": ["local", "lan", "internal"],
           "default": "local"
         },
         "domains": {
-          "description": "Host names berth's proxy forwards to this service, like notes.example.com. Needs port and expose: local.",
+          "description": "Host names berth's proxy forwards to this service, like notes.example.com. Needs port and expose: local or lan.",
           "type": "array",
           "uniqueItems": true,
           "items": {
@@ -123,7 +123,7 @@
           "additionalProperties": { "type": "string", "pattern": "^/" }
         },
         "health": {
-          "description": "A deploy only succeeds once this path answers with 2xx or 3xx. Needs port and expose: local.",
+          "description": "A deploy only succeeds once this path answers with 2xx or 3xx. Needs port and expose: local or lan.",
           "type": "object",
           "additionalProperties": false,
           "required": ["http"],
