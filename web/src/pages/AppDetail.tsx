@@ -2,9 +2,58 @@ import { useEffect, useRef, useState } from "react";
 import { api, useEvents, useLive, type Job } from "../api";
 import { Link, navigate } from "../router";
 import { useMe } from "../auth";
-import { Box, JobView, Status, ago } from "../ui";
+import { Box, JobView, Status, ago, until } from "../ui";
 
 const MAX_LOG_CHARS = 200_000;
+
+function Domains({ app, canRetry }: { app: string; canRetry: boolean }) {
+  const list = useLive(api.domains, 15_000);
+  const [error, setError] = useState<string | null>(null);
+  const mine = list.data?.filter((d) => d.app === app) ?? [];
+  const retry = (domain: string) => {
+    setError(null);
+    api
+      .retryDomain(domain)
+      .then(list.refresh)
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
+  };
+  return (
+    <Box title="domains">
+      {(error ?? list.error) && <div className="r pad">{error ?? list.error}</div>}
+      <dl className="kv">
+        {mine.map((d) => (
+          <div key={d.domain}>
+            <dt>domain</dt>
+            <dd>
+              <div className="wrap">{d.domain}</div>
+              <div>
+                {d.https === "valid" ? (
+                  <>
+                    <span className="ok">https</span>{" "}
+                    <span className="d">{d.expires_at && `certificate ends ${until(d.expires_at)}`}</span>
+                  </>
+                ) : d.https === "off" ? (
+                  <span className="d">http only</span>
+                ) : (
+                  <span className={d.https === "failed" ? "r" : "d"}>
+                    {{ waiting: "waiting for a certificate", issuing: "getting a certificate…", failed: "no certificate" }[d.https]}
+                  </span>
+                )}
+              </div>
+              <div className="d">{d.addresses.length ? `resolves to ${d.addresses.join(", ")}` : "resolves to nothing"}</div>
+              {d.error && <div className="r wrap">{d.error}</div>}
+              {d.error && canRetry && (
+                <button className="btn" onClick={() => retry(d.domain)}>
+                  try again now
+                </button>
+              )}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </Box>
+  );
+}
 
 function useLogs(name: string, enabled: boolean, key: string) {
   const [text, setText] = useState("");
@@ -301,6 +350,8 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
               {job ? <JobView job={job} /> : <div className="pad d">no jobs since berthd started</div>}
             </Box>
           </div>
+
+          {a.domains.length > 0 && <Domains app={name} canRetry={can("deploy")} />}
 
           {!can("logs") ? (
             <Box title={`logs · ${name}`}>

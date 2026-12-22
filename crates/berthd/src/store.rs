@@ -159,6 +159,9 @@ impl Store {
                 COMMIT;",
             )?;
         }
+        if version < 4 {
+            conn.execute_batch(crate::certs::SCHEMA)?;
+        }
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
         })

@@ -28,6 +28,7 @@ export type App = {
   command?: string[];
   volumes: Record<string, string>;
   secrets: string[];
+  domains: string[];
   health?: { http: string; timeout: number };
   memory?: number;
   cpus?: number;
@@ -44,6 +45,17 @@ export type Project = {
   created_at: number;
   updated_at: number;
   apps: App[];
+};
+
+export type Domain = {
+  domain: string;
+  app: string;
+  project: string | null;
+  addresses: string[];
+  https: "off" | "waiting" | "issuing" | "valid" | "failed";
+  expires_at: number | null;
+  error: string | null;
+  next_try: number | null;
 };
 
 export type SecretMeta = { key: string; updated_by: string; updated_at: number };
@@ -141,6 +153,8 @@ export const api = {
     if (!res.ok) throw new ApiError(`berthd answered ${res.status}`, res.status);
     return res.text();
   },
+  domains: () => call<Domain[]>("GET", "/api/domains"),
+  retryDomain: (domain: string) => call<null>("POST", `/api/domains/${encodeURIComponent(domain)}/retry`),
   projects: () => call<Project[]>("GET", "/api/projects"),
   project: (name: string) => call<Project>("GET", `/api/projects/${encodeURIComponent(name)}`),
   down: (name: string, volumes: boolean) =>
