@@ -169,7 +169,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth export <name>` | print the berth.yml of a project or app, `-o <file>` to save it |
 | `berth down <project>` | remove a project's apps and network, `--volumes` for its volumes too |
 | `berth secrets <project>` | names of a project's secrets. `set <project> <KEY>` asks for the value or reads it from stdin (`--value <v>` also works), `rm <project> <KEY>` |
-| `berth domains` | domains with their app, certificate and what they resolve to. `retry <domain>` asks for a certificate again now |
+| `berth domains` | domains with their app, certificate and what they resolve to. `retry <domain>` does not wait for the next attempt after a failure |
 | `berth start`, `stop`, `restart <name>` | change whether an app runs |
 | `berth rm <name>` | delete an app and its container |
 | `berth logs <name>` | container output, `-f` to follow, `--tail <n>` for more or less history |
@@ -229,7 +229,7 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `GET` | `/api/secrets/{project}` | secret names, who set them and when |
 | `PUT`, `DELETE` | `/api/secrets/{project}/{key}` | `{"value"}` sets a secret, `DELETE` removes it |
 | `GET` | `/api/domains` | domains with DNS addresses, certificate state, end date and last error |
-| `POST` | `/api/domains/{domain}/retry` | ask for a certificate again now |
+| `POST` | `/api/domains/{domain}/retry` | try again now instead of waiting after a failure |
 | `GET` | `/api/jobs`, `/api/jobs/{id}` | recent jobs, their steps and build output |
 | `GET` | `/api/events` | server-sent events: `apps` when something changed, `job` on every job update |
 | `PATCH` | `/api/account` | your name and email |

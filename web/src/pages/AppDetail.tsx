@@ -40,8 +40,8 @@ function Domains({ app, canRetry }: { app: string; canRetry: boolean }) {
                   </span>
                 )}
               </div>
-              <div className="d">{d.addresses.length ? `resolves to ${d.addresses.join(", ")}` : "resolves to nothing, point an A or AAAA record at this machine"}</div>
-              {d.error && d.addresses.length > 0 && <div className="r wrap">{d.error}</div>}
+              <div className="d">{d.addresses.length ? `resolves to ${d.addresses.join(", ")}` : "resolves to nothing"}</div>
+              {d.error && <div className="r wrap">{d.error}</div>}
               {d.error && canRetry && (
                 <button className="btn" onClick={() => retry(d.domain)}>
                   try again now

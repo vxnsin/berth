@@ -1,6 +1,6 @@
 //! Certificates for the domains in berth.yml: storage, TLS listener and ACME.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -80,8 +80,9 @@ impl CertRow {
         self.not_after - (self.not_after - self.not_before) / 3
     }
 
-    fn due(&self, t: i64) -> bool {
-        self.next_try <= t && t >= self.renew_at()
+    /// `asked`: someone wants the next attempt now.
+    fn due(&self, t: i64, asked: bool) -> bool {
+        (asked || self.next_try <= t) && t >= self.renew_at()
     }
 }
 
@@ -142,12 +143,6 @@ impl Store {
              ON CONFLICT(domain) DO UPDATE SET error = ?2, fails = ?3, next_try = ?4",
             params![domain, error, fails, next_try],
         )?;
-        Ok(())
-    }
-
-    fn retry_cert(&self, domain: &str) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE certs SET next_try = 0 WHERE domain = ?1", [domain])?;
         Ok(())
     }
 
@@ -234,6 +229,8 @@ pub struct Certs {
     /// Open HTTP-01 challenges: token → key authorization.
     challenges: Mutex<HashMap<String, String>>,
     issuing: Mutex<Option<String>>,
+    /// Domains whose next attempt should not wait for `next_try`.
+    asked: Mutex<HashSet<String>>,
     wake: Notify,
 }
 
@@ -302,6 +299,7 @@ impl Certs {
             live: RwLock::new(live),
             challenges: Mutex::default(),
             issuing: Mutex::default(),
+            asked: Mutex::default(),
             wake: Notify::new(),
         }))
     }
@@ -317,10 +315,22 @@ impl Certs {
         self.challenges.lock().unwrap().get(token).cloned()
     }
 
-    pub fn retry(&self, domain: &str) -> rusqlite::Result<()> {
-        self.store.retry_cert(domain)?;
+    /// Asks for the next attempt now; the inner error says why there is nothing to do.
+    pub fn retry(&self, domain: &str) -> rusqlite::Result<Result<(), String>> {
+        if self.acme.is_none() {
+            return Ok(Err(
+                "HTTPS is off; start berthd with --acme-email to get certificates".into(),
+            ));
+        }
+        let row = self.store.certs()?.into_iter().find(|r| r.domain == domain);
+        if row.is_some_and(|r| !r.due(now(), true)) {
+            return Ok(Err(format!(
+                "{domain} has a valid certificate; berthd renews it by itself"
+            )));
+        }
+        self.asked.lock().unwrap().insert(domain.to_owned());
         self.wake.notify_one();
-        Ok(())
+        Ok(Ok(()))
     }
 
     fn install(&self, domain: &str, chain: &str, key: &str) -> Result<(), String> {
@@ -437,7 +447,8 @@ impl Certs {
                 .find(|r| r.domain == domain)
                 .cloned()
                 .unwrap_or_default();
-            if !row.due(now()) {
+            let asked = self.asked.lock().unwrap().remove(&domain);
+            if !row.due(now(), asked) {
                 continue;
             }
             *self.issuing.lock().unwrap() = Some(domain.clone());
@@ -458,6 +469,7 @@ impl Certs {
                     .map_err(|e| (e, row.fails + 1, wait))
             };
             *self.issuing.lock().unwrap() = None;
+            self.challenges.lock().unwrap().clear();
             match result {
                 Ok(()) => println!("berthd: certificate for {domain} is ready"),
                 Err((e, fails, wait)) => {
@@ -499,7 +511,7 @@ impl Certs {
                 account
                     .update_contacts(&[contact.as_str()])
                     .await
-                    .map_err(reason)?;
+                    .map_err(|e| self.account_failed(acme, e))?;
                 let credentials = serde_json::from_str(&copy).map_err(|e| e.to_string())?;
                 (account, credentials)
             }
@@ -528,6 +540,14 @@ impl Certs {
         Ok(account)
     }
 
+    /// Forgets an account the CA no longer knows, so the next attempt creates a new one.
+    fn account_failed(&self, acme: &AcmeOptions, e: instant_acme::Error) -> String {
+        if is_unknown_account(&e) {
+            let _ = self.store.delete_setting(&account_setting(&acme.directory));
+        }
+        reason(e)
+    }
+
     async fn issue(
         &self,
         acme: &AcmeOptions,
@@ -542,22 +562,11 @@ impl Certs {
         let mut order = match acc.new_order(&NewOrder::new(&names)).await {
             Ok(o) => o,
             Err(e) => {
-                if is_unknown_account(&e) {
-                    *account = None;
-                    let _ = self.store.delete_setting(&account_setting(&acme.directory));
-                }
-                return Err(reason(e));
+                *account = None;
+                return Err(self.account_failed(acme, e));
             }
         };
-        let mut tokens = Vec::new();
-        let result = self.validate(&mut order, &mut tokens).await;
-        {
-            let mut open = self.challenges.lock().unwrap();
-            for t in &tokens {
-                open.remove(t);
-            }
-        }
-        result?;
+        self.validate(&mut order).await?;
 
         let key = rcgen::KeyPair::generate().map_err(|e| e.to_string())?;
         let mut params =
@@ -569,7 +578,7 @@ impl Certs {
         self.install(domain, &chain, &key.serialize_pem())
     }
 
-    async fn validate(&self, order: &mut Order, tokens: &mut Vec<String>) -> Result<(), String> {
+    async fn validate(&self, order: &mut Order) -> Result<(), String> {
         let mut all = order.authorizations();
         while let Some(authz) = all.next().await {
             let mut authz = authz.map_err(reason)?;
@@ -579,12 +588,10 @@ impl Certs {
             let mut challenge = authz
                 .challenge(ChallengeType::Http01)
                 .ok_or("the CA offers no HTTP-01 challenge")?;
-            let token = challenge.token.clone();
             self.challenges.lock().unwrap().insert(
-                token.clone(),
+                challenge.token.clone(),
                 challenge.key_authorization().as_str().to_owned(),
             );
-            tokens.push(token);
             challenge.set_ready().await.map_err(reason)?;
         }
         let failure = match order.poll_ready(&polling()).await {
@@ -744,15 +751,16 @@ pub mod tests {
 
     #[test]
     fn renews_in_the_last_third_and_waits_after_a_failure() {
-        assert!(CertRow::default().due(1000));
-        assert!(!row(0, 900).due(599));
-        assert!(row(0, 900).due(600));
+        assert!(CertRow::default().due(1000, false));
+        assert!(!row(0, 900).due(599, true));
+        assert!(row(0, 900).due(600, false));
         let failed = CertRow {
             next_try: 700,
             ..row(0, 900)
         };
-        assert!(!failed.due(699));
-        assert!(failed.due(700));
+        assert!(!failed.due(699, false));
+        assert!(failed.due(699, true));
+        assert!(failed.due(700, false));
     }
 
     #[test]
@@ -794,7 +802,28 @@ pub mod tests {
         assert_eq!(views[0].error.as_deref(), Some("no luck"));
         assert_eq!(views[1].https, HttpsState::Waiting);
 
-        certs.retry("localhost.test").unwrap();
-        assert_eq!(store.certs().unwrap()[0].next_try, 0);
+        assert!(certs.retry("localhost.test").unwrap().is_err());
+        assert!(certs.retry("new.test").unwrap().is_ok());
+        assert!(certs.asked.lock().unwrap().contains("new.test"));
+
+        let off = Certs::open(store, vault, None).unwrap();
+        assert!(off.retry("new.test").unwrap().is_err());
+    }
+
+    #[test]
+    fn forgets_an_account_the_ca_does_not_know() {
+        let store = Store::memory();
+        let certs = open(&store, &Vault::ephemeral());
+        let acme = certs.acme.clone().unwrap();
+        let setting = account_setting(&acme.directory);
+        let api = |kind: &str| {
+            let json = format!(r#"{{"type":"urn:ietf:params:acme:error:{kind}"}}"#);
+            instant_acme::Error::Api(serde_json::from_str(&json).unwrap())
+        };
+        store.put_setting(&setting, b"x").unwrap();
+        certs.account_failed(&acme, api("rateLimited"));
+        assert!(store.setting(&setting).unwrap().is_some());
+        certs.account_failed(&acme, api("accountDoesNotExist"));
+        assert!(store.setting(&setting).unwrap().is_none());
     }
 }

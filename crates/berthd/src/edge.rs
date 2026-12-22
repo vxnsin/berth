@@ -225,6 +225,7 @@ async fn handle(
     if !edge.secure
         && !route.local
         && !proxied
+        && !req.headers().contains_key(X_FORWARDED_PROTO)
         && let Some(port) = edge.certs.https_port(&host)
     {
         let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
@@ -601,6 +602,8 @@ mod tests {
             "{res}"
         );
         let behind = fetch(http, "web.example.com", "X-Forwarded-For: 9.9.9.9\r\n").await;
+        assert!(behind.starts_with("HTTP/1.1 200"), "{behind}");
+        let behind = fetch(http, "web.example.com", "X-Forwarded-Proto: https\r\n").await;
         assert!(behind.starts_with("HTTP/1.1 200"), "{behind}");
 
         let mut roots = RootCertStore::empty();

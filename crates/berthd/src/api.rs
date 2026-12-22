@@ -158,7 +158,9 @@ async fn retry_domain(
             format!("no service uses the domain '{domain}'"),
         ));
     }
-    ctx.certs.retry(&domain)?;
+    ctx.certs
+        .retry(&domain)?
+        .map_err(|e| Failure(StatusCode::CONFLICT, e))?;
     p.audit(&ctx.store, "domain.retry", &domain, "");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
