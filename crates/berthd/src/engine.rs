@@ -27,6 +27,8 @@ const OUTPUT_EVERY: Duration = Duration::from_millis(200);
 pub const HOST_PORTS: std::ops::Range<u16> = 20000..30000;
 /// How long the reconciler leaves a version alone after it failed while an older one ran.
 const HOLD: Duration = Duration::from_secs(600);
+/// How many times a new container may be checked before it has to stay up.
+const CHECKS: usize = 6;
 const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1466,14 +1468,29 @@ impl<R: Runtime> Engine<R> {
 
     async fn check(&self, job: Option<u64>, app: &App, id: &str) -> Result<(), String> {
         self.step(job, "check", "container keeps running");
-        tokio::time::sleep(self.settle).await;
-        let list = self.runtime.list().await.map_err(|e| e.to_string())?;
-        match list.iter().find(|c| c.id == id) {
-            Some(c) if c.state == ContainerState::Running => self.step_ok(job),
-            Some(c) => return Err(self.failure_with_logs(id, &c.status).await),
-            None => return Err("container disappeared".into()),
+        let mut restarts = 0;
+        for left in (0..CHECKS).rev() {
+            tokio::time::sleep(self.settle).await;
+            let list = self.runtime.list().await.map_err(|e| e.to_string())?;
+            let Some(c) = list.iter().find(|c| c.id == id) else {
+                return Err("container disappeared".into());
+            };
+            // A container that keeps crashing also counts as running for a moment.
+            let before = restarts;
+            restarts = self.runtime.restarts(id).await.map_err(|e| e.to_string())?;
+            if c.state == ContainerState::Running && restarts == before {
+                self.step_ok(job);
+                return self.health(job, app, id).await;
+            }
+            if !is_up(c) || left == 0 {
+                let status = match restarts {
+                    0 => c.status.clone(),
+                    n => format!("restarted {n} times"),
+                };
+                return Err(self.failure_with_logs(id, &status).await);
+            }
         }
-        self.health(job, app, id).await
+        Ok(())
     }
 
     async fn health(&self, job: Option<u64>, app: &App, id: &str) -> Result<(), String> {
@@ -2033,6 +2050,8 @@ mod tests {
         next: AtomicU64,
         /// Images whose containers exit at once.
         broken: Mutex<BTreeSet<String>>,
+        /// Restarts to report, one per question; 0 once it is empty.
+        restarts: Mutex<VecDeque<i64>>,
         /// What happened, like `start c1`.
         log: Mutex<Vec<String>>,
     }
@@ -2108,6 +2127,14 @@ mod tests {
                 c.name = name.into();
             }
             Ok(())
+        }
+        async fn restarts(&self, _id: &str) -> berth_runtime::Result<i64> {
+            let mut left = self.restarts.lock().unwrap();
+            Ok(match left.len() {
+                0 => 0,
+                1 => left[0],
+                _ => left.pop_front().unwrap(),
+            })
         }
         fn logs(&self, _id: &str, _follow: bool, _tail: usize) -> LogStreamBox {
             Box::pin(futures_util::stream::empty())
@@ -2546,6 +2573,18 @@ services:
             e.app_view("duo-api").await.unwrap().urls[0],
             "http://d.example.com:7080/api"
         );
+    }
+
+    #[tokio::test]
+    async fn a_crash_loop_fails_but_one_crash_does_not() {
+        let e = engine();
+        e.runtime.restarts.lock().unwrap().extend([1, 1]);
+        assert_eq!(deploy(&e, "app:1").await.state, RunState::Ok);
+        *e.runtime.restarts.lock().unwrap() = (1..=9).collect();
+        let job = deploy(&e, "app:2").await;
+        assert_eq!(job.state, RunState::Failed);
+        assert!(job.error.unwrap().contains("restarted 6 times"));
+        assert_eq!(stored(&e).image, "app:1");
     }
 
     #[tokio::test]

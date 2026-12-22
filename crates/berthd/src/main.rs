@@ -233,21 +233,46 @@ async fn main() -> ExitCode {
         );
     }
 
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    if let Err(e) = axum::serve(
+    let stopping = Arc::new(tokio::sync::Notify::new());
+    let stopped = stopping.clone();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown)
-    .await
-    {
-        eprintln!("berthd: {e}");
-        return ExitCode::FAILURE;
+    .with_graceful_shutdown(async move { stopped.notified().await });
+    let signal = async {
+        stop_signal().await;
+        stopping.notify_one();
+        // Open dashboards keep an event stream that never ends by itself.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    };
+    tokio::select! {
+        r = server => {
+            if let Err(e) = r {
+                eprintln!("berthd: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        _ = signal => {}
     }
     lan.close().await;
     ExitCode::SUCCESS
+}
+
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        // systemd and docker stop send SIGTERM.
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// The proxy's listeners: the chosen address, plus [::1] next to 127.0.0.1 when it is free.

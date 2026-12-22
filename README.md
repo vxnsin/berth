@@ -52,7 +52,7 @@ An app is a name, an image, an optional container port and environment variables
 
 Container ports are published on `127.0.0.1` only. Without `--host-port`, berth picks a free port from 20000 upward, which can change with a deploy while the proxy runs; the app's name stays. Containers get Docker's `unless-stopped` restart policy, so a crashed process comes back without berth.
 
-Every change runs as a job with steps (`pull`, `create`, `start`, `check`). The CLI prints them as they finish, and the dashboard shows them live. If a container exits during `check`, the job fails and shows its last log lines.
+Every change runs as a job with steps (`pull`, `create`, `start`, `check`). The CLI prints them as they finish, and the dashboard shows them live. `check` waits until the container has stayed up for two seconds, and gives one that crashes at the start, for example because its database is not ready, twelve seconds to settle. Otherwise the job fails and shows its last log lines.
 
 ### Updates and rollback
 
