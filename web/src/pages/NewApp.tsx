@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { api, useLive, type AppInput } from "../api";
 import { Link, navigate } from "../router";
 import { Box } from "../ui";
+import { Unlock } from "./Unlock";
 
 function parseEnv(text: string): Record<string, string> | string {
   const env: Record<string, string> = {};
@@ -21,6 +22,8 @@ export function NewApp({ from }: { from: string | null }) {
   const [port, setPort] = useState("");
   const [hostPort, setHostPort] = useState("");
   const [env, setEnv] = useState("");
+  // Names of variables whose values are not loaded; they stay as they are.
+  const [hidden, setHidden] = useState<string[]>([]);
   const [domains, setDomains] = useState("");
   const dns = useLive(api.dns, 60_000);
   const [error, setError] = useState<string | null>(null);
@@ -36,7 +39,7 @@ export function NewApp({ from }: { from: string | null }) {
         setPort(a.port ? String(a.port) : "");
         setHostPort(a.fixed_port && a.host_port ? String(a.host_port) : "");
         setDomains(a.domains.join(" "));
-        setEnv(Object.entries(a.env).map(([k, v]) => `${k}=${v}`).join("\n"));
+        setHidden(Object.keys(a.env));
       })
       .catch((e) => setError(String(e.message ?? e)));
   }, [from]);
@@ -45,7 +48,8 @@ export function NewApp({ from }: { from: string | null }) {
     e.preventDefault();
     const parsed = parseEnv(env);
     if (typeof parsed === "string") return setError(parsed);
-    const input: AppInput = { name: name.trim(), image: image.trim(), env: parsed, domains: domains.toLowerCase().split(/[\s,]+/).filter(Boolean) };
+    const input: AppInput = { name: name.trim(), image: image.trim(), domains: domains.toLowerCase().split(/[\s,]+/).filter(Boolean) };
+    if (hidden.length === 0) input.env = parsed;
     if (port) input.port = Number(port);
     if (port && hostPort) input.host_port = Number(hostPort);
     setBusy(true);
@@ -137,10 +141,24 @@ export function NewApp({ from }: { from: string | null }) {
               ))}
             </div>
           )}
-          <label>
-            <span>environment</span>
-            <textarea value={env} onChange={(e) => setEnv(e.target.value)} placeholder={"KEY=value\nOTHER=value"} rows={4} spellCheck={false} />
-          </label>
+          {from && hidden.length > 0 ? (
+            <div>
+              <p className="hint d">environment, stays as it is: {hidden.join(", ")}</p>
+              <Unlock
+                label="show and edit values"
+                load={async (pw) => {
+                  const { env } = await api.reveal(from, pw);
+                  setEnv(Object.entries(env).map(([k, v]) => `${k}=${v}`).join("\n"));
+                  setHidden([]);
+                }}
+              />
+            </div>
+          ) : (
+            <label>
+              <span>environment</span>
+              <textarea value={env} onChange={(e) => setEnv(e.target.value)} placeholder={"KEY=value\nOTHER=value"} rows={4} spellCheck={false} />
+            </label>
+          )}
           {error && <div className="r">{error}</div>}
           <div className="actions">
             <button className="btn primary" disabled={busy}>

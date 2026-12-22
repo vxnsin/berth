@@ -90,8 +90,8 @@ pub struct AppInput {
     pub image: String,
     pub port: Option<u16>,
     pub host_port: Option<u16>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    /// Without it the app keeps the variables it has.
+    pub env: Option<BTreeMap<String, String>>,
     /// Without it the app keeps the domains it has.
     pub domains: Option<Vec<String>>,
 }
@@ -119,8 +119,6 @@ pub struct AppView {
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectView {
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub file: Option<String>,
     pub updated_by: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -813,7 +811,8 @@ impl<R: Runtime> Engine<R> {
         if input.host_port.is_some() && input.port.is_none() {
             return Err(EngineError::BadRequest("host_port needs a port".into()));
         }
-        if let Some(k) = input.env.keys().find(|k| !valid_env_key(k)) {
+        let mut keys = input.env.iter().flat_map(BTreeMap::keys);
+        if let Some(k) = keys.find(|k| !valid_env_key(k)) {
             return Err(EngineError::BadRequest(format!(
                 "'{k}' is not a valid variable name"
             )));
@@ -854,7 +853,10 @@ impl<R: Runtime> Engine<R> {
             image: input.image.trim().to_owned(),
             port: input.port,
             host_port,
-            env: input.env,
+            env: input
+                .env
+                .or(existing.as_ref().map(|e| e.env.clone()))
+                .unwrap_or_default(),
             desired: Desired::Running,
             created_at: existing.as_ref().map_or(ts, |a| a.created_at),
             updated_at: ts,
@@ -1961,9 +1963,11 @@ impl<R: Runtime> Engine<R> {
     fn view(&self, app: App, containers: Option<&Vec<ContainerInfo>>) -> AppView {
         let revs = self.revs(&app);
         let urls = self.urls(&app.name);
+        let view = view(app, &revs, containers);
         AppView {
             urls,
-            ..view(app, &revs, containers)
+            app: without_values(view.app.clone()),
+            ..view
         }
     }
 
@@ -1988,7 +1992,6 @@ impl<R: Runtime> Engine<R> {
     fn project_view(
         &self,
         p: Project,
-        with_file: bool,
         containers: Option<&Vec<ContainerInfo>>,
     ) -> Result<ProjectView, EngineError> {
         let apps = self
@@ -1998,7 +2001,6 @@ impl<R: Runtime> Engine<R> {
             .map(|a| self.view(a, containers))
             .collect();
         Ok(ProjectView {
-            file: with_file.then_some(p.file),
             name: p.name,
             updated_by: p.updated_by,
             created_at: p.created_at,
@@ -2012,7 +2014,7 @@ impl<R: Runtime> Engine<R> {
         self.store
             .projects()?
             .into_iter()
-            .map(|p| self.project_view(p, false, containers.as_ref().ok()))
+            .map(|p| self.project_view(p, containers.as_ref().ok()))
             .collect()
     }
 
@@ -2022,7 +2024,22 @@ impl<R: Runtime> Engine<R> {
             .project(name)?
             .ok_or_else(|| EngineError::NotFound(format!("no project named '{name}'")))?;
         let containers = self.runtime.list().await;
-        self.project_view(p, true, containers.as_ref().ok())
+        self.project_view(p, containers.as_ref().ok())
+    }
+
+    pub fn project_file(&self, name: &str) -> Result<String, EngineError> {
+        self.store
+            .project(name)?
+            .map(|p| p.file)
+            .ok_or_else(|| EngineError::NotFound(format!("no project named '{name}'")))
+    }
+
+    /// The variables of an app with their values.
+    pub fn env(&self, name: &str) -> Result<BTreeMap<String, String>, EngineError> {
+        self.store
+            .get(name)?
+            .map(|a| a.env)
+            .ok_or_else(|| EngineError::NotFound(format!("no app named '{name}'")))
     }
 
     pub fn secrets(&self, scope: &str) -> Result<Vec<crate::store::SecretMeta>, EngineError> {
@@ -2086,6 +2103,12 @@ impl<R: Runtime> Engine<R> {
             .map(|c| c.id.clone())
             .ok_or_else(|| EngineError::NotFound(format!("'{name}' has no container yet")))
     }
+}
+
+/// The app with the names of its variables only: values can be passwords.
+pub fn without_values(mut app: App) -> App {
+    app.env.values_mut().for_each(String::clear);
+    app
 }
 
 fn view(
@@ -2353,7 +2376,7 @@ mod tests {
             image: image.into(),
             port: Some(80),
             host_port: None,
-            env: BTreeMap::new(),
+            env: None,
             domains: None,
         }
     }
@@ -2471,7 +2494,7 @@ services:
         let (first, id) = e.apply(input("web", "nginx:alpine")).unwrap();
         wait(&e, id).await;
         let mut next = input("web", "nginx:alpine");
-        next.env.insert("MODE".into(), "x".into());
+        next.env = Some(BTreeMap::from([("MODE".into(), "x".into())]));
         let (second, id) = e.apply(next).unwrap();
         let job = wait(&e, id).await;
         assert_eq!(job.state, RunState::Ok);
@@ -2805,7 +2828,7 @@ services:
         b.host_port = Some(25000);
         assert!(matches!(e.apply(b), Err(EngineError::Conflict(_))));
         let mut env = input("c", "nginx");
-        env.env.insert("1BAD".into(), "x".into());
+        env.env = Some(BTreeMap::from([("1BAD".into(), "x".into())]));
         assert!(matches!(e.apply(env), Err(EngineError::BadRequest(_))));
     }
 
@@ -2874,9 +2897,11 @@ services:
 
         let views = e.projects().await.unwrap();
         assert_eq!(views.len(), 1);
-        assert!(views[0].file.is_none());
         assert!(views[0].apps.iter().all(|a| a.status == "running"));
-        assert!(e.project("shop").await.unwrap().file.is_some());
+        let web = views[0].apps.iter().find(|a| a.app.name == "shop-web");
+        assert_eq!(web.unwrap().app.env["MODE"], "", "views hold no values");
+        assert_eq!(e.env("shop-web").unwrap()["MODE"], "prod");
+        assert!(e.project_file("shop").unwrap().contains("MODE: prod"));
     }
 
     #[tokio::test]
@@ -3026,7 +3051,7 @@ services:
     async fn export_writes_a_berth_yml_that_parses() {
         let e = engine();
         let mut i = input("web", "nginx:alpine");
-        i.env.insert("MODE".into(), "prod".into());
+        i.env = Some(BTreeMap::from([("MODE".into(), "prod".into())]));
         i.domains = Some(vec!["*.example.com".into()]);
         e.apply(i).unwrap();
         let text = e.export("web").unwrap();

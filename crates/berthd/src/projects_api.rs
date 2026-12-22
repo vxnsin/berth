@@ -4,12 +4,13 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::api::{Ctx, Failure};
+use crate::api::{Ctx, Failure, Input, Reveal, unlock};
 use crate::auth::{Perm, Principal};
 use crate::engine::{JobRef, ProjectInput};
 
@@ -26,6 +27,8 @@ pub fn routes() -> Router<Arc<Ctx>> {
         )
         .route("/api/projects", get(list))
         .route("/api/projects/{name}", get(one).put(up).delete(down))
+        .route("/api/projects/{name}/export", get(export))
+        .route("/api/projects/{name}/reveal", post(reveal))
         .route("/api/secrets/{scope}", get(secrets))
         .route(
             "/api/secrets/{scope}/{key}",
@@ -94,6 +97,31 @@ async fn list(State(ctx): S, p: Principal) -> Result<Response, Failure> {
 async fn one(State(ctx): S, p: Principal, Path(name): Path<String>) -> Result<Response, Failure> {
     p.require(Perm::Read)?;
     Ok(Json(ctx.engine.project(&name).await?).into_response())
+}
+
+async fn export(
+    State(ctx): S,
+    p: Principal,
+    Path(name): Path<String>,
+) -> Result<Response, Failure> {
+    p.require_values()?;
+    let text = ctx.engine.project_file(&name)?;
+    Ok(([(CONTENT_TYPE, "text/yaml; charset=utf-8")], text).into_response())
+}
+
+async fn reveal(
+    State(ctx): S,
+    p: Principal,
+    Path(name): Path<String>,
+    body: Input<Reveal>,
+) -> Result<Response, Failure> {
+    let file = ctx.engine.project_file(&name)?;
+    unlock(&ctx, &p, &name, body).await?;
+    Ok((
+        [(CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "file": file })),
+    )
+        .into_response())
 }
 
 #[derive(Serialize)]

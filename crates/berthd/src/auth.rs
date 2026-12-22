@@ -137,6 +137,19 @@ impl Principal {
         }
     }
 
+    /// Routes that answer with values of variables. A browser session has to enter the
+    /// password instead, so an unattended dashboard gives nothing away.
+    pub fn require_values(&self) -> Result<(), Failure> {
+        self.require(Perm::Deploy)?;
+        match self.kind {
+            Kind::Token { .. } => Ok(()),
+            Kind::Session(_) => Err(Failure(
+                StatusCode::FORBIDDEN,
+                "enter your password to see this".into(),
+            )),
+        }
+    }
+
     pub fn via(&self) -> String {
         match &self.kind {
             Kind::Session(_) => "dashboard".into(),

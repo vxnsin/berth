@@ -11,6 +11,7 @@ export BERTH_PASSWORD=e2e-harbor-password
 edge=127.0.0.1:18100
 export BERTH_EDGE=$edge
 export BERTH_PORT_CHECK=http://127.0.0.1:18191
+export BERTH_IP_SERVICE=http://127.0.0.1:18191/ip
 berth="$bin/berth"
 app_url=http://127.0.0.1:18080
 
@@ -34,8 +35,9 @@ if [ -n "${CI:-}" ]; then
   export BERTH_ACME_CA_ROOT="$BERTH_DATA/pebble/certs/pebble.minica.pem"
 fi
 
-# Stands in for the service that looks at our ports from the internet: only 18092 is open.
+# Stands in for the service that looks at our ports from the internet: only 18092 is open. Also tells our IP.
 node -e 'require("http").createServer((q, r) => {
+  if (q.url === "/ip") return r.end(require("fs").readFileSync(process.env.BERTH_DATA + "/ip"));
   const port = Number(q.url.slice(1));
   r.end(JSON.stringify({ ip: "203.0.113.7", port, reachable: port === 18092 }));
 }).listen(18191, "127.0.0.1")' &
@@ -345,6 +347,17 @@ YML
   records=$(curl -fsS http://127.0.0.1:18190/records)
   grep -q "taken.zone.test A 203.0.113.7" <<<"$records" || fail "the record was not replaced: $records"
   if grep -q TXT <<<"$records"; then fail "a challenge was left behind: $records"; fi
+
+  say "records follow the public IP"
+  echo 203.0.113.50 >"$BERTH_DATA/ip"
+  "$berth" dns address auto | tee /dev/stderr | grep -q "auto, 203.0.113.50, checked just now" || fail "auto did not take the public IP"
+  sleep 3
+  curl -fsS http://127.0.0.1:18190/records | grep -q "taken.zone.test A 203.0.113.50" || fail "the record did not follow the IP"
+  echo 100.64.3.4 >"$BERTH_DATA/ip"
+  "$berth" dns address auto | tee /dev/stderr | grep -q "100.64.3.4 is not a public IPv4 address" || fail "no warning for a CGNAT address"
+  sleep 3
+  curl -fsS http://127.0.0.1:18190/records | grep -q "taken.zone.test A 203.0.113.50" || fail "the last address was not kept"
+  "$berth" dns address 203.0.113.7 | grep -q "address *203.0.113.7" || fail "a fixed address does not end auto"
   "$berth" rm zoned
   sleep 3
   records=$(curl -fsS http://127.0.0.1:18190/records)

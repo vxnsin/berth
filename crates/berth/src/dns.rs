@@ -9,6 +9,10 @@ struct Dns {
     connected: bool,
     team: Option<String>,
     address: Option<String>,
+    #[serde(default)]
+    address_auto: bool,
+    address_checked_at: Option<i64>,
+    address_warning: Option<String>,
     suggestion: Option<String>,
     zones: Vec<Zone>,
     error: Option<String>,
@@ -42,10 +46,28 @@ fn show(d: &Dns) {
     }
     let team = d.team.as_deref().unwrap_or("default team");
     println!("  {:<10} vercel, {team}", "account");
+    let checked = match d.address_checked_at.map(|t| crate::account::now() - t) {
+        Some(s) if s < 60 => "checked just now".to_owned(),
+        Some(s) => format!("checked {} min ago", s / 60),
+        None => "not checked yet".to_owned(),
+    };
     match (&d.address, &d.suggestion) {
+        (a, _) if d.address_auto => {
+            let a = a.as_deref().unwrap_or("none yet");
+            println!("  {:<10} auto, {a}, {checked}", "address");
+        }
         (Some(a), _) => println!("  {:<10} {a}", "address"),
         (None, Some(s)) => println!("  {:<10} not set; run `berth dns address {s}`", "address"),
-        (None, None) => println!("  {:<10} not set; run `berth dns address <ip>`", "address"),
+        (None, None) => println!(
+            "  {:<10} not set; run `berth dns address <ip>` or `berth dns address auto`",
+            "address"
+        ),
+    }
+    if let Some(w) = &d.address_warning {
+        println!("  ! {w}");
+        if d.address.is_some() {
+            println!("    the records keep the last address");
+        }
     }
     println!();
     if d.zones.is_empty() {
@@ -107,7 +129,7 @@ pub fn dns(client: &Client, args: &[String]) -> Out {
         ["replace", domain] => return replace(client, domain),
         _ => {
             return Err(Fail(
-                "usage: berth dns [connect [--team t] | disconnect | address <ip or host> | auto <zone> on|off | replace <domain>]".into(),
+                "usage: berth dns [connect [--team t] | disconnect | address auto|<ip or host> | auto <zone> on|off | replace <domain>]".into(),
             ));
         }
     };

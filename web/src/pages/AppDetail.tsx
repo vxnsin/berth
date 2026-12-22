@@ -3,6 +3,7 @@ import { api, useEvents, useLive, type Job } from "../api";
 import { Link, navigate } from "../router";
 import { useMe } from "../auth";
 import { DnsRecord } from "./Domains";
+import { Unlock, useShown } from "./Unlock";
 import { Box, JobView, Status, ago, until } from "../ui";
 
 const MAX_LOG_CHARS = 200_000;
@@ -150,7 +151,8 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
   const [job, setJob] = useState<Job | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [yml, setYml] = useState<string | null>(null);
+  const [yml, setYml] = useShown<string>();
+  const [values, setValues] = useShown<Record<string, string>>();
   const logBox = useRef<HTMLPreElement>(null);
   const stick = useRef(true);
 
@@ -250,19 +252,13 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
               </>
             )}
             {!inProject && (
-              <button
-                className="btn"
-                onClick={() =>
-                  yml !== null
-                    ? setYml(null)
-                    : api
-                        .exportApp(name)
-                        .then(setYml)
-                        .catch((e) => setError(e instanceof Error ? e.message : String(e)))
-                }
-              >
-                {yml === null ? "berth.yml" : "hide berth.yml"}
-              </button>
+              yml === null ? (
+                <Unlock label="berth.yml" load={async (pw) => setYml((await api.reveal(name, pw)).file)} />
+              ) : (
+                <button className="btn" onClick={() => setYml(null)}>
+                  hide berth.yml
+                </button>
+              )
             )}
             <span className="spacer" />
             {inProject && <span className="d">part of {a.project}: change it in berth.yml</span>}
@@ -422,16 +418,21 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
                 <div>
                   <dt>env</dt>
                   <dd>
-                    {Object.keys(a.env).length === 0 ? (
-                      <span className="d">none</span>
+                    {Object.keys(a.env).length === 0 && <span className="d">none</span>}
+                    {Object.keys(a.env).map((k) => (
+                      <div key={k}>
+                        <span className="p">{k}</span>
+                        <span className="d">=</span>
+                        {values ? values[k] : <span className="d">••••••••</span>}
+                      </div>
+                    ))}
+                    {values ? (
+                      <button className="btn small" onClick={() => setValues(null)}>
+                        hide values
+                      </button>
                     ) : (
-                      Object.entries(a.env).map(([k, v]) => (
-                        <div key={k}>
-                          <span className="p">{k}</span>
-                          <span className="d">=</span>
-                          {v}
-                        </div>
-                      ))
+                      Object.keys(a.env).length > 0 &&
+                      can("deploy") && <Unlock label="show values" load={async (pw) => setValues((await api.reveal(name, pw)).env)} />
                     )}
                   </dd>
                 </div>

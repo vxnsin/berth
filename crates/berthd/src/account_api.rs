@@ -310,6 +310,28 @@ fn second_factor(ctx: &Ctx, user: &User, code: &str) -> Result<Option<&'static s
     Ok(None)
 }
 
+/// The password again, for things a signed-in browser alone must not show.
+pub async fn confirm_password(ctx: &Ctx, p: &Principal, password: String) -> Result<(), Failure> {
+    let keys = [format!("confirm:{}", p.user.id)];
+    if let Some(wait) = ctx.throttle.wait(&keys) {
+        return Err(Failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("too many wrong passwords, try again in {wait}s"),
+        ));
+    }
+    let stored = ctx.store.user_with_password(&p.user.email)?;
+    let ok = match stored {
+        Some((_, hash)) => verify(password, hash).await,
+        None => false,
+    };
+    if !ok {
+        ctx.throttle.fail(&keys);
+        return Err(Failure(StatusCode::FORBIDDEN, "wrong password".into()));
+    }
+    ctx.throttle.clear(&keys);
+    Ok(())
+}
+
 async fn login(
     State(ctx): S,
     client: ClientInfo,

@@ -151,6 +151,7 @@ async fn run(opts: Options, place: update::Place) -> ExitCode {
     let engine = Arc::new(engine::Engine::new(Docker::connect(), store.clone(), vault));
     engine.set_certs(certs.clone());
     tokio::spawn(dns.clone().run(engine.clone()));
+    tokio::spawn(dns.clone().follow(engine.clone()));
     let lan = match lan::Lan::open(store.clone()) {
         Ok(l) => l,
         Err(e) => {

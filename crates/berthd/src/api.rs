@@ -77,6 +77,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/apps/{name}", get(get_app).delete(delete_app))
         .route("/api/apps/{name}/logs", get(logs))
         .route("/api/apps/{name}/export", get(export_app))
+        .route("/api/apps/{name}/reveal", post(reveal_app))
         .route("/api/apps/{name}/releases", get(releases))
         .route("/api/apps/{name}/rollback", post(rollback))
         .route("/api/apps/{name}/{action}", post(action))
@@ -217,7 +218,7 @@ async fn retry_domain(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-type Input<T> = Result<Json<T>, axum::extract::rejection::JsonRejection>;
+pub type Input<T> = Result<Json<T>, axum::extract::rejection::JsonRejection>;
 
 fn input<T>(body: Input<T>) -> Result<T, Failure> {
     body.map(|Json(v)| v)
@@ -325,8 +326,15 @@ async fn set_dns_address(
 ) -> Result<Json<DnsView>, Failure> {
     p.require(Perm::Admin)?;
     let i = input(body)?;
-    ctx.dns.set_address(&i.address)?.map_err(bad)?;
-    p.audit(&ctx.store, "dns.address", i.address.trim(), "");
+    let address = i.address.trim();
+    if address == "auto" {
+        p.audit(&ctx.store, "dns.address", "auto", "");
+        ctx.dns.follow_address().await?;
+    } else {
+        ctx.dns.set_address(address)?.map_err(bad)?;
+        p.audit(&ctx.store, "dns.address", address, "");
+    }
+    ctx.engine.changed();
     Ok(Json(ctx.dns.view()?))
 }
 
@@ -390,9 +398,49 @@ async fn export_app(
     p: Principal,
     Path(name): Path<String>,
 ) -> Result<Response, Failure> {
-    p.require(Perm::Read)?;
+    p.require_values()?;
     let text = ctx.engine.export(&name)?;
     Ok(([(header::CONTENT_TYPE, "text/yaml; charset=utf-8")], text).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct Reveal {
+    password: String,
+}
+
+/// Checks the password, and notes in the audit log who saw or tried to see values.
+pub async fn unlock(
+    ctx: &Ctx,
+    p: &Principal,
+    target: &str,
+    b: Input<Reveal>,
+) -> Result<(), Failure> {
+    p.require(Perm::Deploy)?;
+    let password = input(b)?.password;
+    let result = crate::account_api::confirm_password(ctx, p, password).await;
+    let action = if result.is_ok() {
+        "env.show"
+    } else {
+        "env.show_failed"
+    };
+    p.audit(&ctx.store, action, target, "");
+    result
+}
+
+async fn reveal_app(
+    State(ctx): S,
+    p: Principal,
+    Path(name): Path<String>,
+    body: Input<Reveal>,
+) -> Result<Response, Failure> {
+    let env = ctx.engine.env(&name)?;
+    unlock(&ctx, &p, &name, body).await?;
+    let file = ctx.engine.export(&name)?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "env": env, "file": file })),
+    )
+        .into_response())
 }
 
 #[derive(Serialize)]
@@ -421,7 +469,7 @@ async fn apply(
         StatusCode::ACCEPTED,
         Json(Accepted {
             job,
-            app: Some(app),
+            app: Some(crate::engine::without_values(app)),
         }),
     )
         .into_response())

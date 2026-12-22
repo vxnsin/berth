@@ -15,6 +15,7 @@ export type App = {
   image: string;
   port: number | null;
   host_port: number | null;
+  /** Names only; the values come with `reveal`. */
   env: Record<string, string>;
   desired: "running" | "stopped";
   created_at: number;
@@ -71,7 +72,6 @@ export type Lan = {
 
 export type Project = {
   name: string;
-  file?: string;
   updated_by: string;
   created_at: number;
   updated_at: number;
@@ -114,6 +114,10 @@ export type Dns = {
   connected: boolean;
   team: string | null;
   address: string | null;
+  /** The address follows the public IP of the machine. */
+  address_auto: boolean;
+  address_checked_at: number | null;
+  address_warning: string | null;
   suggestion: string | null;
   zones: { zone: string; auto: boolean; served: boolean }[];
   error: string | null;
@@ -141,7 +145,8 @@ export type AppInput = {
   image: string;
   port?: number;
   host_port?: number;
-  env: Record<string, string>;
+  /** Left out, the app keeps the variables it has. */
+  env?: Record<string, string>;
   domains?: string[];
 };
 
@@ -211,12 +216,10 @@ export const api = {
   action: (name: string, action: "start" | "stop" | "restart") =>
     call<{ job: number }>("POST", `/api/apps/${encodeURIComponent(name)}/${action}`),
   remove: (name: string) => call<{ job: number }>("DELETE", `/api/apps/${encodeURIComponent(name)}`),
-  exportApp: async (name: string) => {
-    const res = await fetch(`/api/apps/${encodeURIComponent(name)}/export`).catch(() => null);
-    if (!res) throw new ApiError("berthd is not reachable");
-    if (!res.ok) throw new ApiError(`berthd answered ${res.status}`, res.status);
-    return res.text();
-  },
+  reveal: (name: string, password: string) =>
+    call<{ env: Record<string, string>; file: string }>("POST", `/api/apps/${encodeURIComponent(name)}/reveal`, { password }),
+  revealProject: (name: string, password: string) =>
+    call<{ file: string }>("POST", `/api/projects/${encodeURIComponent(name)}/reveal`, { password }),
   lan: () => call<Lan>("GET", "/api/lan"),
   setLan: (b: { on: boolean; name?: string }) => call<Lan>("PUT", "/api/lan", b),
   domains: () => call<Domain[]>("GET", "/api/domains"),

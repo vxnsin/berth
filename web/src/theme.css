@@ -170,6 +170,9 @@ code { color: var(--red-soft); background: #0d0d0d; border: 1px solid var(--line
 .form input:focus, .form textarea:focus { border-color: var(--red); }
 .form input:disabled { color: #666; }
 .form textarea { resize: vertical; }
+.unlock { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.unlock input { font: inherit; color: var(--fg); background: #050505; border: 1px solid #262626; padding: 3px 8px; outline: none; }
+.unlock input:focus { border-color: var(--red); }
 .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .hint { font-size: 11px; margin-top: -6px; }
 

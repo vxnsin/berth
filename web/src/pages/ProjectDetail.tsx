@@ -4,6 +4,7 @@ import { useMe } from "../auth";
 import { Link, navigate } from "../router";
 import { Box, Status, ago } from "../ui";
 import { Feedback, useAction } from "./Account";
+import { Unlock, useShown } from "./Unlock";
 
 function Secrets({ project, wanted }: { project: string; wanted: string[] }) {
   const { can } = useMe();
@@ -98,6 +99,7 @@ export function ProjectDetail({ name }: { name: string }) {
   const [confirm, setConfirm] = useState(false);
   const [volumes, setVolumes] = useState(false);
   const a = useAction();
+  const [file, setFile] = useShown<string>();
   const p = project.data;
   const wanted = [...new Set((p?.apps ?? []).flatMap((x) => [...x.secrets, ...Object.values(x.login ?? {})]))].sort();
 
@@ -202,7 +204,21 @@ export function ProjectDetail({ name }: { name: string }) {
           <div className="grid2">
             <Secrets project={name} wanted={wanted} />
             <Box title="berth.yml">
-              <pre className="yml">{p.file ?? ""}</pre>
+              {file !== null ? (
+                <>
+                  <pre className="yml">{file}</pre>
+                  <div className="pad">
+                    <button className="btn small" onClick={() => setFile(null)}>
+                      hide
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="pad">
+                  <p className="d">hidden, because it can hold passwords</p>
+                  {can("deploy") && <Unlock label="show berth.yml" load={async (pw) => setFile((await api.revealProject(name, pw)).file)} />}
+                </div>
+              )}
             </Box>
           </div>
         </>

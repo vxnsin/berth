@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, useLive, type Dns, type Domain } from "../api";
 import { useMe } from "../auth";
 import { Link } from "../router";
-import { Box, until } from "../ui";
+import { Box, ago, until } from "../ui";
 import { Feedback, useAction } from "./Account";
 import { Ports } from "./Ports";
 
@@ -105,7 +105,9 @@ function Vercel({ dns, onDone }: { dns: Dns; onDone: () => void }) {
   const { can } = useMe();
   const [address, setAddress] = useState<string | null>(null);
   const [ask, setAsk] = useState(false);
+  const [fixed, setFixed] = useState(false);
   const a = useAction();
+  const auto = dns.address_auto && !fixed;
   const admin = can("admin");
   const typed = address ?? dns.address ?? dns.suggestion ?? "";
   const run = (f: () => Promise<unknown>) =>
@@ -116,6 +118,23 @@ function Vercel({ dns, onDone }: { dns: Dns; onDone: () => void }) {
   return (
     <>
       {dns.error && <div className="r pad wrap">{dns.error}</div>}
+      {dns.address_auto && (
+        <dl className="kv">
+          <div>
+            <dt>address</dt>
+            <dd>
+              <span className="ok">auto</span> <b>{dns.address ?? "none yet"}</b>{" "}
+              <span className="d">{dns.address_checked_at ? `checked ${ago(dns.address_checked_at)}` : "not checked yet"}</span>
+              {dns.address_warning && (
+                <div className="r wrap">
+                  {dns.address_warning}
+                  {dns.address && "; the records keep the last address"}
+                </div>
+              )}
+            </dd>
+          </div>
+        </dl>
+      )}
       {admin && (
         <form
           className="form"
@@ -124,18 +143,43 @@ function Vercel({ dns, onDone }: { dns: Dns; onDone: () => void }) {
             run(async () => {
               await api.setDnsAddress(typed);
               setAddress(null);
+              setFixed(false);
             });
           }}
         >
-          <label>
-            <span>address the records point at: this machine's public IP, or a host name that follows it</span>
-            <input value={typed} onChange={(e) => setAddress(e.target.value)} placeholder="203.0.113.7" spellCheck={false} required />
-          </label>
+          {!auto && (
+            <label>
+              <span>address the records point at: this machine's public IP, or a host name that follows it</span>
+              <input value={typed} onChange={(e) => setAddress(e.target.value)} placeholder="203.0.113.7" spellCheck={false} required />
+            </label>
+          )}
           <Feedback error={a.error} note={a.note} />
           <div className="actions">
-            <button className="btn" disabled={a.busy || typed === dns.address}>
-              save address
-            </button>
+            {auto ? (
+              <>
+                <button type="button" className="btn" disabled={a.busy} onClick={() => run(() => api.setDnsAddress("auto"))}>
+                  check now
+                </button>
+                <button type="button" className="btn" onClick={() => setFixed(true)}>
+                  use a fixed address
+                </button>
+              </>
+            ) : (
+              <>
+                <button className="btn" disabled={a.busy || (typed === dns.address && !dns.address_auto)}>
+                  save address
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={a.busy}
+                  title="berth looks up the public IP every five minutes"
+                  onClick={() => (dns.address_auto ? setFixed(false) : run(() => api.setDnsAddress("auto")))}
+                >
+                  {dns.address_auto ? "stay on auto" : "follow my public IP"}
+                </button>
+              </>
+            )}
             <span className="spacer" />
             {ask ? (
               <>

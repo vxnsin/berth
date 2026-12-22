@@ -245,16 +245,20 @@ berth can set the DNS records itself for domains whose nameservers are Vercel's.
 $ berth dns connect
   Vercel token:
   account    vercel, default team
-  address    not set; run `berth dns address <ip>`
+  address    not set; run `berth dns address <ip>` or `berth dns address auto`
 
 ZONE                             RECORDS
 example.com                      manual
 
-$ berth dns address 203.0.113.7
+$ berth dns address auto
 $ berth dns auto example.com on
 ```
 
-The address is what the records point at: the machine's public IP, or a host name such as a dynamic DNS name. From then on every domain of an app below `example.com` gets its A, AAAA or CNAME record, and loses it when the app or the domain is removed. Domains you leave on manual are never touched.
+The address is what the records point at: `auto` for the machine's public IP, a fixed IP, or a host name such as a dynamic DNS name. From then on every domain of an app below `example.com` gets its A, AAAA or CNAME record, and loses it when the app or the domain is removed. Domains you leave on manual are never touched.
+
+With `auto` the records follow a home connection whose IP changes. berthd looks up the public IPv4 when it starts and every five minutes, and when it is a new one, it updates the records it created in automatic zones. They have a TTL of 60 seconds, so visitors find the new address soon after. Every change is in the audit log. If the lookup fails or brings no public address, the records keep the last one, `berth dns` and the dashboard show a warning, and berthd tries again every minute. `berth dns address auto` also looks right away when it is on already.
+
+berthd asks [api.ipify.org](https://www.ipify.org), which sees the IP and nothing else. `BERTH_IP_SERVICE` names another service that answers with the caller's IPv4 as plain text. Behind CGNAT or DS-Lite such a service sees your provider's address, and records that point there do not lead to you; `berth ports` shows whether the internet reaches the machine.
 
 berth only changes and deletes records it created. If a name already has another record, or a Vercel project uses it, berth leaves it alone and says so in `berth domains` and the dashboard. `berth dns replace <domain>` then points the name at berth. If you edit one of berth's records at Vercel, it counts as yours from then on. `berth dns disconnect` deletes the token and leaves the records.
 
@@ -304,7 +308,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth lan` | whether the local network reaches the dashboard and apps. `on` opens it (`--name <name>` for another name than berth.local), `off` closes it |
 | `berth ports` | whether the internet reaches the ports that should be public, and what to forward in the router. `check` looks again |
 | `berth domains` | domains with their app, certificate and what they resolve to. `retry <domain>` does not wait for the next attempt after a failure |
-| `berth dns` | the Vercel account and its domains. `connect [--team <t>]` asks for the token or takes `BERTH_VERCEL_TOKEN`, `address <ip or host>`, `auto <zone> on` or `off`, `replace <domain>`, `disconnect` (admins) |
+| `berth dns` | the Vercel account and its domains. `connect [--team <t>]` asks for the token or takes `BERTH_VERCEL_TOKEN`, `address auto` or `<ip or host>`, `auto <zone> on` or `off`, `replace <domain>`, `disconnect` (admins) |
 | `berth update` | install the newest release of berth on this harbor, `--check` only shows it (admins) |
 | `berth start`, `stop`, `restart <name>` | change whether an app runs |
 | `berth releases <name>` | the last ten versions that ran, when, and what changed |
@@ -324,6 +328,8 @@ Open the address `berthd` listens on and sign in. The overview shows `berthd`, t
 
 The look (black, red, JetBrains Mono, pixel tiles) lives in `web/src/theme.css`. The tile letters are in `web/src/glyphs.json`, and `node scripts/wordmark.mjs` renders the wordmark and icons in `assets/` from them.
 
+Variables show their names only, because a value can be a password. "show values" asks for the password of your account and hides them again after two minutes; berth.yml files open the same way. The API never sends values with the apps, viewers cannot open them, and the audit log notes who did. `berth export` prints them for a token with the `deploy` scope. For passwords, `secrets` are the better place: berth stores them encrypted and shows them to nobody.
+
 ## berthd
 
 ```sh
@@ -339,6 +345,7 @@ berthd --listen 127.0.0.1:7070 --edge 127.0.0.1:80 --data /path/to/data
 | `--acme-directory <url>` | `BERTH_ACME_DIRECTORY` | Let's Encrypt; any CA that speaks ACME with HTTP-01 works |
 | `--acme-ca-root <file>` | `BERTH_ACME_CA_ROOT` | system roots; PEM file for a private CA |
 | `--data <dir>` | `BERTH_DATA` | `~/.local/share/berth`, `~/Library/Application Support/berth` on macOS, `%LOCALAPPDATA%\berth` on Windows |
+| | `BERTH_IP_SERVICE` | `https://api.ipify.org`; answers with the public IPv4 for `berth dns address auto` |
 | | `BERTH_PORT_CHECK` | `off` stops the check of public ports from outside; a URL replaces `https://ifconfig.co/port` with a service that answers the same way |
 | | `BERTH_UPDATE_CHECK` | `off` stops the daily look for a new release |
 
@@ -363,9 +370,10 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `GET` | `/api/apps/{name}/releases` | versions that ran, newest first |
 | `POST` | `/api/apps/{name}/rollback` | `{"to": 3}`, or no body for the version before |
 | `GET` | `/api/apps/{name}/logs?follow=true&tail=200` | container output as a text stream |
-| `GET` | `/api/apps/{name}/export` | the app as berth.yml: its project's file, or one written from the app |
+| `GET` | `/api/apps/{name}/export`, `/api/projects/{name}/export` | the app as berth.yml: its project's file, or one written from the app. Needs a token with `deploy` |
+| `POST` | `/api/apps/{name}/reveal`, `/api/projects/{name}/reveal` | `{"password"}` of the signed-in account answers with the variables and the berth.yml |
 | `POST` | `/api/builds?project=&service=&dockerfile=&args=` | a tar of the build context as the body (up to 512 MiB); answers `202` with the build job, whose `output` holds the build log |
-| `GET` | `/api/projects`, `/api/projects/{name}` | projects with their apps, one project with its berth.yml |
+| `GET` | `/api/projects`, `/api/projects/{name}` | projects with their apps, one project |
 | `PUT` | `/api/projects/{name}` | `{"file", "builds": {"web": <job id>}}` validates the file and deploys it; answers `202` with one job per service |
 | `DELETE` | `/api/projects/{name}?volumes=true` | take a project down |
 | `GET` | `/api/secrets/{project}` | secret names, who set them and when |
@@ -379,7 +387,7 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `POST` | `/api/update/check` | ask GitHub for the newest release now (admins) |
 | `GET` | `/api/dns` | the Vercel connection, the address for records and the zones |
 | `PUT`, `DELETE` | `/api/dns/vercel` | `{"token", "team"}` connects an account, `DELETE` forgets it (admins) |
-| `PUT` | `/api/dns/address`, `/api/dns/zones/{zone}` | `{"address"}` and `{"auto": true}` (admins) |
+| `PUT` | `/api/dns/address`, `/api/dns/zones/{zone}` | `{"address"}`, `auto` to follow the public IP, and `{"auto": true}` (admins) |
 | `GET` | `/api/jobs`, `/api/jobs/{id}` | recent jobs, their steps and build output |
 | `GET` | `/api/events` | server-sent events: `apps` when something changed, `job` on every job update |
 | `PATCH` | `/api/account` | your name and email |

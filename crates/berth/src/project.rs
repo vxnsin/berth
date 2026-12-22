@@ -289,21 +289,14 @@ pub fn new(args: &[String]) -> Out {
 pub fn export(client: &Client, args: &[String]) -> Out {
     let name = positional(args, &["-o"])
         .ok_or_else(|| Fail("usage: berth export <project or app> [-o file]".into()))?;
-    #[derive(Deserialize)]
-    struct ProjectFile {
-        file: Option<String>,
-    }
-    let text = match client.get::<ProjectFile>(&format!("/api/projects/{name}")) {
-        Ok(ProjectFile { file: Some(f) }) => f,
-        _ => {
-            let mut reader = api(client, client.stream(&format!("/api/apps/{name}/export")))?;
-            let mut text = String::new();
-            reader
-                .read_to_string(&mut text)
-                .map_err(|e| Fail(format!("export ended early: {e}")))?;
-            text
-        }
+    let mut reader = match client.stream(&format!("/api/projects/{name}/export")) {
+        Ok(r) => r,
+        Err(_) => api(client, client.stream(&format!("/api/apps/{name}/export")))?,
     };
+    let mut text = String::new();
+    reader
+        .read_to_string(&mut text)
+        .map_err(|e| Fail(format!("export ended early: {e}")))?;
     match flag(args, "-o")? {
         Some(out) => {
             std::fs::write(&out, &text).map_err(|e| Fail(format!("cannot write {out}: {e}")))?;

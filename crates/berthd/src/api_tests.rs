@@ -743,3 +743,90 @@ async fn only_admins_open_the_network() {
     let (status, body, _) = call(&app, "PUT", "/api/lan", on("hafen"), Auth::Bearer(&owner)).await;
     assert_eq!((status, &body["name"]), (StatusCode::OK, &json!("hafen")));
 }
+
+#[tokio::test]
+async fn values_of_variables_need_the_password() {
+    let app = app();
+    let owner = setup_owner(&app).await;
+    let web = json!({ "name": "web", "image": "nginx", "env": { "ADMIN_PASSWORD": "hunter2" } });
+    let (status, body, _) = call(&app, "POST", "/api/apps", Some(web), Auth::Bearer(&owner)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(!body.to_string().contains("hunter2"));
+    for path in [
+        "/api/apps",
+        "/api/apps/web",
+        "/api/apps/web/releases",
+        "/api/jobs",
+    ] {
+        let (status, body, _) = call(&app, "GET", path, None, Auth::Bearer(&owner)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.to_string().contains("hunter2"), "{path}: {body}");
+    }
+
+    // Without `env` the variables stay.
+    let again = json!({ "name": "web", "image": "nginx:2" });
+    call(&app, "POST", "/api/apps", Some(again), Auth::Bearer(&owner)).await;
+
+    let developer = invite_and_join(&app, &owner, "developer", "dev@berth.test").await;
+    let viewer = invite_and_join(&app, &owner, "viewer", "view@berth.test").await;
+    let export = "/api/apps/web/export";
+    let (status, _, _) = call(&app, "GET", export, None, Auth::Cookie(&developer)).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a session alone is not enough"
+    );
+    let (status, _, _) = call(&app, "GET", export, None, Auth::Bearer(&owner)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let reveal = |password: &str| Some(json!({ "password": password }));
+    let path = "/api/apps/web/reveal";
+    let (status, _, _) = call(&app, "POST", path, reveal(PW), Auth::Cookie(&viewer)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body, _) = call(
+        &app,
+        "POST",
+        path,
+        reveal("wrong"),
+        Auth::Cookie(&developer),
+    )
+    .await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::FORBIDDEN, &json!("wrong password"))
+    );
+    let (status, body, headers) =
+        call(&app, "POST", path, reveal(PW), Auth::Cookie(&developer)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["env"]["ADMIN_PASSWORD"], "hunter2");
+    assert!(body["file"].as_str().unwrap().contains("nginx:2"));
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+
+    let (_, audit, _) = call(
+        &app,
+        "GET",
+        "/api/audit?action=env",
+        None,
+        Auth::Bearer(&owner),
+    )
+    .await;
+    let text = audit.to_string();
+    assert!(
+        text.contains("env.show_failed") && text.contains("dev@berth.test"),
+        "{text}"
+    );
+
+    let mut last = StatusCode::OK;
+    for _ in 0..12 {
+        last = call(
+            &app,
+            "POST",
+            path,
+            reveal("guess"),
+            Auth::Cookie(&developer),
+        )
+        .await
+        .0;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}

@@ -1,7 +1,7 @@
 //! DNS records at Vercel for the domains of apps. berth only ever touches records it created.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+use crate::accounts::NewAudit;
 use crate::engine::{Engine, Event};
 use crate::http::{self, Http, causes};
-use crate::store::Store;
+use crate::store::{Store, now};
 use crate::vault::Vault;
 
 pub const SCHEMA: &str = "BEGIN;
@@ -38,6 +39,12 @@ const RETRY: Duration = Duration::from_secs(60);
 const COMMENT: &str = "managed by berth";
 const ACCOUNT: &str = "dns.vercel";
 const ADDRESS: &str = "dns.address";
+/// Set while `ADDRESS` follows the public IP.
+const FOLLOW: &str = "dns.address.auto";
+/// Answers with the caller's IPv4 address and nothing else.
+const IP_SERVICE: &str = "https://api.ipify.org";
+const IP_TIMEOUT: Duration = Duration::from_secs(10);
+const IP_EVERY: Duration = Duration::from_secs(300);
 /// Record types that decide where a name leads.
 const LEADING: [&str; 4] = ["A", "AAAA", "CNAME", "ALIAS"];
 
@@ -285,16 +292,12 @@ impl Vercel {
             })
     }
 
-    async fn update(&self, id: &str, name: &str, want: &Want) -> Result<(), ApiError> {
-        let body = json!({ "name": name, "type": want.kind, "value": want.value });
-        self.call(
-            Method::PATCH,
-            &format!("/v1/domains/records/{id}"),
-            "",
-            Some(body),
-        )
-        .await
-        .map(|_| ())
+    /// Returns the record's id, which Vercel may have changed.
+    async fn update(&self, id: &str, name: &str, want: &Want) -> Result<String, ApiError> {
+        let body = json!({ "name": name, "type": want.kind, "value": want.value, "ttl": 60 });
+        let path = format!("/v1/domains/records/{id}");
+        let v = self.call(Method::PATCH, &path, "", Some(body)).await?;
+        Ok(v["id"].as_str().unwrap_or(id).to_owned())
     }
 
     /// A record that is gone already counts as deleted.
@@ -438,6 +441,12 @@ pub struct DnsView {
     pub connected: bool,
     pub team: Option<String>,
     pub address: Option<String>,
+    /// The address follows the public IP of this machine.
+    pub address_auto: bool,
+    /// When berthd last asked for the public IP.
+    pub address_checked_at: Option<i64>,
+    /// Why the last question brought no usable address.
+    pub address_warning: Option<String>,
     /// A public address of this machine, if it has one.
     pub suggestion: Option<String>,
     pub zones: Vec<ZoneView>,
@@ -452,11 +461,21 @@ pub struct Txt {
 /// What a pass depends on; the same again needs no new questions to Vercel.
 type Inputs = (BTreeSet<String>, BTreeSet<String>, Option<String>);
 
+#[derive(Debug, Clone, Default)]
+struct Lookup {
+    at: Option<i64>,
+    warning: Option<String>,
+}
+
 pub struct Dns {
     store: Store,
     vault: Vault,
     http: Http,
     base: String,
+    ip_http: Http,
+    ip_service: String,
+    /// Held while the saved address changes.
+    lookup: Mutex<Lookup>,
     zones: Mutex<Vec<Zone>>,
     hosts: Mutex<BTreeMap<String, HostView>>,
     error: Mutex<Option<String>>,
@@ -469,20 +488,34 @@ pub struct Dns {
 
 impl Dns {
     pub fn open(store: Store, vault: Vault) -> Result<Arc<Dns>, String> {
-        let base = std::env::var("BERTH_VERCEL_API").unwrap_or_default();
+        let or = |key: &str, default: &str| {
+            std::env::var(key)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or(default.to_owned())
+        };
         Self::at(
             store,
             vault,
-            if base.is_empty() { API } else { &base }.to_owned(),
+            or("BERTH_VERCEL_API", API),
+            or("BERTH_IP_SERVICE", IP_SERVICE),
         )
     }
 
-    fn at(store: Store, vault: Vault, base: String) -> Result<Arc<Dns>, String> {
+    fn at(
+        store: Store,
+        vault: Vault,
+        base: String,
+        ip_service: String,
+    ) -> Result<Arc<Dns>, String> {
         Ok(Arc::new(Dns {
             store,
             vault,
             http: http::client()?,
             base,
+            ip_http: http::client_v4()?,
+            ip_service,
+            lookup: Mutex::default(),
             zones: Mutex::default(),
             hosts: Mutex::default(),
             error: Mutex::default(),
@@ -515,14 +548,105 @@ impl Dns {
             .and_then(|v| String::from_utf8(v).ok()))
     }
 
+    fn follows(&self) -> rusqlite::Result<bool> {
+        Ok(self.store.setting(FOLLOW)?.is_some())
+    }
+
+    /// Lets the address follow the public IP. The last one stays until berthd knows better.
+    pub async fn follow_address(&self) -> rusqlite::Result<()> {
+        {
+            let _change = self.lookup.lock().unwrap();
+            self.store.put_setting(FOLLOW, b"1")?;
+        }
+        self.look_up().await.map(|_| ())
+    }
+
+    /// Asks for the public IP. True: the address or the warning is a new one.
+    async fn look_up(&self) -> rusqlite::Result<bool> {
+        if !self.follows()? {
+            return Ok(false);
+        }
+        let answer = http::get(&self.ip_http, &self.ip_service, 1 << 10, IP_TIMEOUT)
+            .await
+            .and_then(|text| public_v4(&String::from_utf8_lossy(&text)));
+        let mut lookup = self.lookup.lock().unwrap();
+        // Someone may have set a fixed address in the meantime.
+        if !self.follows()? {
+            return Ok(false);
+        }
+        lookup.at = Some(now());
+        let ip = match answer {
+            Ok(ip) => ip.to_string(),
+            Err(e) => {
+                let warning = Some(format!("cannot find the public address: {e}"));
+                let new = lookup.warning != warning;
+                if let Some(w) = warning.as_ref().filter(|_| new) {
+                    eprintln!("berthd: DNS: {w}");
+                }
+                lookup.warning = warning;
+                return Ok(new);
+            }
+        };
+        let recovered = lookup.warning.take().is_some();
+        let before = self.address()?;
+        if before.as_ref() == Some(&ip) {
+            return Ok(recovered);
+        }
+        self.store.put_setting(ADDRESS, ip.as_bytes())?;
+        let detail = match &before {
+            Some(b) => format!("public IP changed, was {b}"),
+            None => "public IP found".to_owned(),
+        };
+        println!("berthd: DNS address {ip}: {detail}");
+        crate::auth::record(
+            &self.store,
+            NewAudit {
+                actor_id: None,
+                actor: "berthd",
+                via: "auto",
+                action: "dns.address",
+                target: &ip,
+                detail: &detail,
+                ip: "",
+            },
+        );
+        self.wake.notify_one();
+        Ok(true)
+    }
+
+    /// Follows the public IP until berthd stops.
+    pub async fn follow<R: Runtime + 'static>(self: Arc<Self>, engine: Arc<Engine<R>>) {
+        loop {
+            // Without an account nothing uses the address.
+            let used = self.account().is_ok_and(|a| a.is_some());
+            let mut wait = IP_EVERY;
+            if used {
+                match self.look_up().await {
+                    Ok(true) => engine.changed(),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("berthd: DNS: database: {e}"),
+                }
+                if self.lookup.lock().unwrap().warning.is_some() {
+                    wait = RETRY;
+                }
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
     pub fn view(&self) -> rusqlite::Result<DnsView> {
         let account = self.account()?;
         let auto = self.store.auto_zones()?;
+        let lookup = self.lookup.lock().unwrap().clone();
+        let follows = self.follows()?;
         let zones = self.zones.lock().unwrap();
         Ok(DnsView {
             connected: account.is_some(),
             team: account.and_then(|a| a.team),
             address: self.address()?,
+            address_auto: follows,
+            address_checked_at: lookup.at.filter(|_| follows),
+            address_warning: lookup.warning.filter(|_| follows),
             suggestion: public_address(),
             zones: zones
                 .iter()
@@ -609,7 +733,11 @@ impl Dns {
                 "'{address}' is not an address others can reach, like 203.0.113.7 or home.example.com"
             )));
         }
+        let mut lookup = self.lookup.lock().unwrap();
+        self.store.delete_setting(FOLLOW)?;
         self.store.put_setting(ADDRESS, address.as_bytes())?;
+        *lookup = Lookup::default();
+        drop(lookup);
         self.wake.notify_one();
         Ok(Ok(()))
     }
@@ -850,14 +978,28 @@ impl Dns {
                 let name = name_in(host, zone);
                 let want = Want::new(address, name.is_empty());
                 let agreed = self.agreed.lock().unwrap().remove(host);
+                let mine = own.iter().find(|o| &o.host == host);
                 let step = decide(
                     &name,
                     &want,
                     &records,
-                    own.iter().find(|o| &o.host == host),
+                    mine,
                     projects.contains(host),
                     agreed.as_deref(),
                 );
+                // Vercel changed the record, but its answer never arrived.
+                if step == Step::Nothing
+                    && let Some(o) = mine.filter(|o| !want.is(&o.kind, &o.value))
+                    && records.iter().any(|r| r.id == o.id)
+                {
+                    self.store
+                        .put_own_record(&Own {
+                            kind: want.kind.to_owned(),
+                            value: want.value.clone(),
+                            ..o.clone()
+                        })
+                        .map_err(|e| format!("database: {e}"))?;
+                }
                 if let Step::Blocked(why) = step {
                     show(host, HostState::Conflict, Some(why));
                     continue;
@@ -889,8 +1031,11 @@ impl Dns {
         let id = match step {
             Step::Nothing | Step::Blocked(_) => return Ok(()),
             Step::Update(id) => {
-                client.update(&id, &name, want).await?;
-                id
+                let new = client.update(&id, &name, want).await?;
+                if new != id {
+                    self.store.forget_own_record(&id).map_err(database)?;
+                }
+                new
             }
             Step::Create(in_the_way) => {
                 for id in in_the_way {
@@ -931,19 +1076,27 @@ impl Dns {
     }
 }
 
+/// Whether the internet can reach `ip` at all, going by its range.
+fn reachable(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    let shared = o[0] == 100 && (64..128).contains(&o[1]);
+    let benchmark = o[0] == 198 && (18..20).contains(&o[1]);
+    !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || shared || benchmark)
+        && (1..224).contains(&o[0])
+}
+
+fn public_v4(answer: &str) -> Result<Ipv4Addr, String> {
+    let answer = answer.trim();
+    match answer.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) if reachable(ip) => Ok(ip),
+        Ok(ip) => Err(format!("{ip} is not a public IPv4 address")),
+        Err(_) => Err("the service answered with something else than an address".into()),
+    }
+}
+
 /// The first address of this machine that the internet could reach.
 fn public_address() -> Option<String> {
-    let public = |ip: &IpAddr| match ip {
-        IpAddr::V4(v) => {
-            let o = v.octets();
-            !(v.is_private()
-                || v.is_loopback()
-                || v.is_link_local()
-                || v.is_unspecified()
-                || (o[0] == 100 && (64..128).contains(&o[1])))
-        }
-        IpAddr::V6(_) => false,
-    };
+    let public = |ip: &IpAddr| matches!(ip, IpAddr::V4(v) if reachable(*v));
     if_addrs::get_if_addrs()
         .ok()?
         .into_iter()
@@ -965,6 +1118,7 @@ pub mod tests {
         Dns::at(
             store.clone(),
             Vault::ephemeral(),
+            "http://127.0.0.1:1".into(),
             "http://127.0.0.1:1".into(),
         )
         .unwrap()
@@ -1073,6 +1227,11 @@ pub mod tests {
                             if r["id"] == id.as_str() {
                                 r["type"] = b["type"].clone();
                                 r["value"] = b["value"].clone();
+                                r["ttl"] = b["ttl"].clone();
+                                // Records keep their id, but berth must not count on it.
+                                let new = format!("{id}+");
+                                r["id"] = json!(new);
+                                return Json(json!({ "id": new }));
                             }
                         }
                         Json(json!({}))
@@ -1114,7 +1273,7 @@ pub mod tests {
         let others = fake.list();
         let store = Store::memory();
         let vault = Vault::ephemeral();
-        let dns = Dns::at(store.clone(), vault.clone(), base).unwrap();
+        let dns = Dns::at(store.clone(), vault.clone(), base, String::new()).unwrap();
 
         let e = dns.connect("bad", None).await.unwrap().unwrap_err();
         assert!(e.contains("Not authorized"), "{e}");
@@ -1206,6 +1365,132 @@ pub mod tests {
         dns.disconnect().await.unwrap();
         assert!(!dns.view().unwrap().connected);
         assert!(!dns.handles("api.example.com"));
+    }
+
+    /// Answers with whatever the test puts in; empty is an error.
+    async fn ip_service() -> (Arc<Mutex<String>>, String) {
+        let says = Arc::new(Mutex::new(String::new()));
+        let answer = says.clone();
+        let app = Router::new().route(
+            "/",
+            get(move || async move {
+                let text = answer.lock().unwrap().clone();
+                if text.is_empty() {
+                    Err(StatusCode::BAD_GATEWAY)
+                } else {
+                    Ok(text)
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        (says, base)
+    }
+
+    #[tokio::test]
+    async fn follows_the_public_address() {
+        let (fake, base) = vercel().await;
+        let (says, ip) = ip_service().await;
+        fake.add("www", "A", "203.0.113.7", "me");
+        fake.add("shop", "CNAME", "elsewhere.net", "me");
+        let store = Store::memory();
+        let dns = Dns::at(store.clone(), Vault::ephemeral(), base, ip).unwrap();
+        dns.connect("good", None).await.unwrap().unwrap();
+        put(
+            &store,
+            &["api.example.com", "www.example.com", "shop.example.com"],
+        );
+        let audited = || {
+            store
+                .audit_list(&crate::accounts::AuditFilter {
+                    limit: 50,
+                    ..Default::default()
+                })
+                .unwrap()
+                .into_iter()
+                .filter(|a| a.action == "dns.address")
+                .map(|a| (a.actor, a.target, a.detail))
+                .collect::<Vec<_>>()
+        };
+
+        dns.follow_address().await.unwrap();
+        let v = dns.view().unwrap();
+        assert!(v.address_auto && v.address.is_none() && v.address_checked_at.is_some());
+        assert!(v.address_warning.unwrap().contains("502"));
+
+        *says.lock().unwrap() = "203.0.113.7\n".into();
+        assert!(dns.look_up().await.unwrap());
+        let v = dns.view().unwrap();
+        assert_eq!(v.address.as_deref(), Some("203.0.113.7"));
+        assert!(v.address_warning.is_none());
+        dns.set_auto("example.com", true).unwrap().unwrap();
+        sync(&dns).await;
+        assert!(fake.list().contains(&"api A 203.0.113.7".into()));
+        assert_eq!(audited().len(), 1);
+
+        assert!(!dns.look_up().await.unwrap(), "the address is the same");
+        assert_eq!(audited().len(), 1);
+
+        for (answer, why) in [
+            ("", "502"),
+            ("192.168.1.20", "not a public IPv4"),
+            ("100.72.0.9", "not a public IPv4"),
+            ("2001:db8::1", "not a public IPv4"),
+            ("<html>", "something else"),
+        ] {
+            *says.lock().unwrap() = answer.into();
+            dns.look_up().await.unwrap();
+            let v = dns.view().unwrap();
+            assert_eq!(v.address.as_deref(), Some("203.0.113.7"), "{answer}");
+            let warning = v.address_warning.unwrap();
+            assert!(warning.contains(why), "{warning}");
+        }
+        sync(&dns).await;
+        assert!(fake.list().contains(&"api A 203.0.113.7".into()));
+
+        // Twice, because a record that berth takes for foreign would stay behind.
+        for (n, new) in ["203.0.113.99", "203.0.113.100"].into_iter().enumerate() {
+            *says.lock().unwrap() = new.into();
+            assert!(dns.look_up().await.unwrap());
+            sync(&dns).await;
+            assert_eq!(
+                fake.list(),
+                [
+                    format!("api A {new}"),
+                    "shop CNAME elsewhere.net".into(),
+                    "www A 203.0.113.7".into()
+                ],
+                "only berth's own record moves"
+            );
+            assert_eq!(audited().len(), n + 2);
+        }
+        let ttl = |r: &Value| r["name"] == "api" && r["ttl"] == 60;
+        assert!(fake.records.lock().unwrap().iter().any(ttl));
+        assert!(audited().contains(&(
+            "berthd".into(),
+            "203.0.113.99".into(),
+            "public IP changed, was 203.0.113.7".into()
+        )));
+
+        // Vercel took the change, but berth never heard of it.
+        for r in fake.records.lock().unwrap().iter_mut() {
+            if r["name"] == "api" {
+                r["value"] = "203.0.113.101".into();
+            }
+        }
+        for new in ["203.0.113.101", "203.0.113.102"] {
+            *says.lock().unwrap() = new.into();
+            dns.look_up().await.unwrap();
+            sync(&dns).await;
+            assert_eq!(state(&dns, "api.example.com").0, HostState::Ok);
+        }
+
+        dns.set_address("home.example.net").unwrap().unwrap();
+        assert!(!dns.look_up().await.unwrap());
+        let v = dns.view().unwrap();
+        assert!(!v.address_auto && v.address_checked_at.is_none());
+        assert_eq!(v.address.as_deref(), Some("home.example.net"));
     }
 
     #[test]
