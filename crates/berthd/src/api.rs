@@ -91,6 +91,9 @@ struct Health {
     uptime_secs: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     data_dir: Option<String>,
+    /// Address of the dashboard through the proxy; missing while the proxy is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edge: Option<String>,
     runtime: RuntimeHealth,
 }
 
@@ -125,6 +128,10 @@ async fn health(State(ctx): S, MaybePrincipal(p): MaybePrincipal) -> Json<Health
         target: crate::TARGET,
         uptime_secs: ctx.started.elapsed().as_secs(),
         data_dir: p.map(|_| ctx.data_dir.display().to_string()),
+        edge: ctx
+            .engine
+            .edge_port()
+            .map(|port| crate::edge::url(crate::edge::DASHBOARD_HOST, port)),
         runtime,
     })
 }

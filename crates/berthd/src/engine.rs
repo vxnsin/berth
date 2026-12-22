@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 
+use crate::edge::Routes;
 use crate::store::{App, Desired, Extra, Project, Store, now};
 use crate::vault::Vault;
 
@@ -100,7 +101,10 @@ pub struct AppView {
     pub app: App,
     pub status: &'static str,
     pub container: Option<String>,
+    /// Direct address on this machine, without the proxy.
     pub url: Option<String>,
+    /// Addresses by name through the proxy, best one first.
+    pub urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,6 +158,10 @@ pub struct Engine<R: Runtime> {
     busy: Arc<Mutex<HashMap<String, usize>>>,
     events: broadcast::Sender<Event>,
     settle: Duration,
+    /// Port of the proxy, 0 while it is off.
+    edge_port: AtomicU16,
+    /// Built on demand and dropped whenever apps change.
+    routes: Mutex<Option<Arc<Routes>>>,
 }
 
 struct Busy {
@@ -329,7 +337,46 @@ impl<R: Runtime> Engine<R> {
             busy: Arc::default(),
             events,
             settle: Duration::from_secs(2),
+            edge_port: AtomicU16::new(0),
+            routes: Mutex::new(None),
         }
+    }
+
+    pub fn set_edge_port(&self, port: u16) {
+        self.edge_port.store(port, Ordering::Relaxed);
+    }
+
+    pub fn edge_port(&self) -> Option<u16> {
+        Some(self.edge_port.load(Ordering::Relaxed)).filter(|p| *p != 0)
+    }
+
+    pub fn routes(&self) -> Arc<Routes> {
+        let mut cached = self.routes.lock().unwrap();
+        if let Some(r) = &*cached {
+            return r.clone();
+        }
+        match self.store.list() {
+            Ok(apps) => {
+                let r = Arc::new(Routes::build(&apps));
+                *cached = Some(r.clone());
+                r
+            }
+            Err(e) => {
+                eprintln!("berthd: cannot read routes: {e}");
+                Arc::default()
+            }
+        }
+    }
+
+    fn urls(&self, app: &str) -> Vec<String> {
+        let Some(port) = self.edge_port() else {
+            return Vec::new();
+        };
+        self.routes()
+            .hosts(app)
+            .iter()
+            .map(|h| crate::edge::url(h, port))
+            .collect()
     }
 
     #[cfg(test)]
@@ -343,6 +390,9 @@ impl<R: Runtime> Engine<R> {
     }
 
     fn emit(&self, event: Event) {
+        if matches!(event, Event::Apps) {
+            *self.routes.lock().unwrap() = None;
+        }
         let _ = self.events.send(event);
     }
 
@@ -545,6 +595,11 @@ impl<R: Runtime> Engine<R> {
         match (port, wanted) {
             (None, _) => Ok(None),
             (Some(_), Some(h)) => {
+                if self.edge_port() == Some(h) {
+                    return Err(EngineError::Conflict(format!(
+                        "host port {h} is used by berth's proxy, which serves the app by name; leave the host port out, or move the proxy with berthd --edge"
+                    )));
+                }
                 if self.host_port_taken(name, h, project)? {
                     return Err(EngineError::Conflict(format!(
                         "host port {h} is used by another app"
@@ -650,6 +705,7 @@ impl<R: Runtime> Engine<R> {
         if !self.store.set_desired(name, Desired::Running)? {
             return Err(EngineError::NotFound(format!("no app named '{name}'")));
         }
+        self.emit(Event::Apps);
         Ok(self.spawn_job(name, "restart"))
     }
 
@@ -784,9 +840,23 @@ impl<R: Runtime> Engine<R> {
             )));
         }
 
+        let others: Vec<App> = self
+            .store
+            .list()?
+            .into_iter()
+            .filter(|a| a.project.as_deref() != Some(name))
+            .collect();
         let mut images = BTreeMap::new();
         for (svc, s) in &file.services {
             let app = app_name(name, svc);
+            for d in &s.domains {
+                if let Some(o) = others.iter().find(|o| o.extra.domains.contains(d)) {
+                    return Err(EngineError::Conflict(format!(
+                        "domain {d} is already used by '{}'",
+                        o.name
+                    )));
+                }
+            }
             if let Some(other) = self.store.get(&app)?
                 && other.project.as_deref() != Some(name)
             {
@@ -868,6 +938,7 @@ impl<R: Runtime> Engine<R> {
                     memory: s.memory_bytes(),
                     cpus: s.cpus(),
                     built,
+                    domains: s.domains.clone(),
                 },
             };
             planned.push(app);
@@ -1365,7 +1436,11 @@ impl<R: Runtime> Engine<R> {
 
     fn view(&self, app: App, containers: Option<&Vec<ContainerInfo>>) -> AppView {
         let revs = self.revs(&app);
-        view(app, &revs, containers)
+        let urls = self.urls(&app.name);
+        AppView {
+            urls,
+            ..view(app, &revs, containers)
+        }
     }
 
     pub async fn views(&self) -> Result<Vec<AppView>, EngineError> {
@@ -1504,6 +1579,7 @@ fn view(
             status: "unknown",
             container: None,
             url,
+            urls: Vec::new(),
         };
     };
     let hash = spec_for(&app, revs).labels[LABEL_SPEC].clone();
@@ -1538,6 +1614,7 @@ fn view(
         status,
         container: current.map(|c| c.status.clone()),
         url,
+        urls: Vec::new(),
         app,
     }
 }
@@ -2086,6 +2163,49 @@ services:
             e.down_project("shop", false),
             Err(EngineError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn apps_get_names_once_the_proxy_runs() {
+        let e = engine();
+        e.apply(input("web", "nginx:alpine")).unwrap();
+        assert!(e.app_view("web").await.unwrap().urls.is_empty());
+        e.set_edge_port(7080);
+        assert_eq!(
+            e.app_view("web").await.unwrap().urls,
+            ["http://web.localhost:7080"]
+        );
+        let mut taken = input("other", "nginx:alpine");
+        taken.host_port = Some(7080);
+        assert!(matches!(e.apply(taken), Err(EngineError::Conflict(_))));
+
+        let up = |project: &str| {
+            e.apply_project(
+                project,
+                ProjectInput {
+                    file: format!("schema: 1\nname: {project}\nservices:\n  site:\n    image: a\n    port: 80\n    domains: [a.example.com]\n"),
+                    builds: BTreeMap::new(),
+                },
+                "t",
+            )
+        };
+        let (_, jobs) = up("one").unwrap();
+        wait_all(&e, &jobs).await;
+        assert_eq!(
+            e.app_view("one-site").await.unwrap().urls,
+            [
+                "http://a.example.com:7080",
+                "http://one.localhost:7080",
+                "http://one-site.localhost:7080"
+            ]
+        );
+        assert!(matches!(up("two"), Err(EngineError::Conflict(_))));
+
+        let id = e.set_desired("web", Desired::Stopped).unwrap();
+        assert!(!e.routes().find("web.localhost", true).unwrap().running);
+        wait(&e, id).await;
+        e.restart("web").unwrap();
+        assert!(e.routes().find("web.localhost", true).unwrap().running);
     }
 
     #[tokio::test]

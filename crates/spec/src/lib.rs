@@ -32,6 +32,8 @@ pub struct Service {
     pub host_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Expose::is_local")]
     pub expose: Expose,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, Scalar>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -233,6 +235,24 @@ pub fn valid_name(name: &str) -> bool {
 
 pub const MAX_SERVICES: usize = 50;
 
+/// A host name like notes.example.com, in lower case and without port or path.
+pub fn valid_domain(host: &str) -> bool {
+    let label = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.chars().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-'))
+    };
+    host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(label)
+        && !host
+            .rsplit('.')
+            .next()
+            .is_some_and(|t| t.chars().all(|c| c.is_ascii_digit()))
+}
+
 pub fn valid_env_key(key: &str) -> bool {
     let mut chars = key.chars();
     matches!(chars.next(), Some('A'..='Z' | 'a'..='z' | '_'))
@@ -336,6 +356,7 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
         );
     }
     let mut host_ports: BTreeMap<u16, &str> = BTreeMap::new();
+    let mut domains: BTreeMap<&str, &str> = BTreeMap::new();
     for (key, s) in &file.services {
         let k = key.as_str();
         if !valid_name(k) {
@@ -407,6 +428,30 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
                 c.at(
                     &["services", k, "host_port"],
                     format!("host_port {h} is also used by '{other}'"),
+                );
+            }
+        }
+        if !s.domains.is_empty() && (s.port.is_none() || s.expose != Expose::Local) {
+            c.at(
+                &["services", k, "domains"],
+                "domains need a port and expose: local",
+            );
+        }
+        for d in &s.domains {
+            if !valid_domain(d) {
+                c.at(
+                    &["services", k, "domains"],
+                    format!("'{d}' is not a host name like notes.example.com"),
+                );
+            } else if d.ends_with(".localhost") {
+                c.at(
+                    &["services", k, "domains"],
+                    format!("'{d}': berth gives out the .localhost names itself"),
+                );
+            } else if let Some(other) = domains.insert(d, k) {
+                c.at(
+                    &["services", k, "domains"],
+                    format!("domain {d} is already used by '{other}'"),
                 );
             }
         }
@@ -653,6 +698,32 @@ services:
 
         let p = problems("schema: 1\nname: x\nservices:\n  web:\n    image: a\n    port: eighty\n");
         assert_eq!(p[0].line, 6);
+    }
+
+    #[test]
+    fn domains_are_host_names_used_once() {
+        let file = |web: &str, api: &str| {
+            format!(
+                "schema: 1\nname: x\nservices:\n  api:\n    image: a\n    port: 1\n    domains: [{api}]\n  web:\n    image: a\n    port: 2\n    domains: [{web}]\n"
+            )
+        };
+        assert!(parse(&file("notes.example.com", "api.example.com")).is_ok());
+        for bad in [
+            "http://a.example.com",
+            "a.example.com:80",
+            "A.example.com",
+            "example",
+            "10.0.0.1",
+            "x.localhost",
+            "api.example.com",
+        ] {
+            let p = problems(&file(&format!("'{bad}'"), "api.example.com"));
+            assert_eq!((p.len(), p[0].line), (1, 11), "{bad}: {p:?}");
+        }
+        let p = problems(
+            "schema: 1\nname: x\nservices:\n  web:\n    image: a\n    port: 2\n    expose: internal\n    domains: [a.example.com]\n",
+        );
+        assert!(p[0].message.contains("expose: local"));
     }
 
     #[test]

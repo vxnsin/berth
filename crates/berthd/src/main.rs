@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use berth_runtime::Docker;
 use rust_embed::{EmbeddedFile, RustEmbed};
+use tokio::net::{TcpListener, TcpStream};
 
 mod account_api;
 mod accounts;
@@ -16,6 +17,7 @@ mod api;
 mod api_tests;
 mod auth;
 mod crypto;
+mod edge;
 mod engine;
 mod projects_api;
 mod store;
@@ -24,6 +26,8 @@ mod vault;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const TARGET: &str = env!("BERTH_TARGET");
 const DEFAULT_LISTEN: &str = "127.0.0.1:7070";
+/// Port 80 needs root on Linux and is often taken, so there is a second choice.
+const DEFAULT_EDGE: [&str; 2] = ["127.0.0.1:80", "127.0.0.1:7080"];
 const RECONCILE_EVERY: Duration = Duration::from_secs(15);
 
 #[derive(RustEmbed)]
@@ -34,6 +38,14 @@ struct Dashboard;
 struct Options {
     listen: SocketAddr,
     data_dir: PathBuf,
+    edge: EdgeOption,
+}
+
+#[derive(Debug, PartialEq)]
+enum EdgeOption {
+    Default,
+    At(SocketAddr),
+    Off,
 }
 
 enum Command {
@@ -99,15 +111,17 @@ async fn main() -> ExitCode {
 
     let needs_setup = store.user_count().map(|n| n == 0).unwrap_or(false);
     let ctx = Arc::new(api::Ctx {
-        engine,
+        engine: engine.clone(),
         started: Instant::now(),
         data_dir: opts.data_dir.clone(),
         store,
         throttle: auth::Throttle::default(),
     });
     let app = api::router(ctx).fallback(dashboard);
+    let routes = engine.clone();
+    let proxy = edge::router(move || routes.routes(), app.clone());
 
-    let listener = match tokio::net::TcpListener::bind(opts.listen).await {
+    let listener = match TcpListener::bind(opts.listen).await {
         Ok(l) => l,
         Err(e) => {
             eprintln!("berthd: cannot listen on {}: {e}", opts.listen);
@@ -115,6 +129,33 @@ async fn main() -> ExitCode {
         }
     };
     println!("berthd {VERSION} listening on http://{}", opts.listen);
+    match open_edge(&opts.edge).await {
+        Ok(listeners) => {
+            for (i, l) in listeners.into_iter().enumerate() {
+                if let (0, Ok(addr)) = (i, l.local_addr()) {
+                    engine.set_edge_port(addr.port());
+                    println!(
+                        "berthd proxy on {addr}, dashboard at {}",
+                        edge::url(edge::DASHBOARD_HOST, addr.port())
+                    );
+                }
+                let service = proxy
+                    .clone()
+                    .into_make_service_with_connect_info::<SocketAddr>();
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(l, service).await {
+                        eprintln!("berthd: proxy stopped: {e}");
+                    }
+                });
+            }
+        }
+        Err(e) => {
+            eprintln!("berthd: {e}");
+            if opts.edge != EdgeOption::Default {
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     println!("berthd data in {}", opts.data_dir.display());
     if Dashboard::get("index.html").is_none() {
         eprintln!("berthd: dashboard not embedded, build web/ before compiling");
@@ -147,6 +188,42 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// The proxy's listeners: the chosen address, plus [::1] next to 127.0.0.1 when it is free.
+async fn open_edge(edge: &EdgeOption) -> Result<Vec<TcpListener>, String> {
+    let (candidates, explicit) = match edge {
+        EdgeOption::Off => return Ok(Vec::new()),
+        EdgeOption::At(a) => (vec![*a], true),
+        EdgeOption::Default => (
+            DEFAULT_EDGE.iter().filter_map(|a| a.parse().ok()).collect(),
+            false,
+        ),
+    };
+    let mut last = String::new();
+    for addr in candidates {
+        // Windows lets us bind 127.0.0.1:80 beside a server on 0.0.0.0:80 and take its traffic.
+        let probe = tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(addr));
+        if !explicit && matches!(probe.await, Ok(Ok(_))) {
+            last = format!("{addr} is in use");
+            continue;
+        }
+        match TcpListener::bind(addr).await {
+            Ok(l) => {
+                let mut all = vec![l];
+                if addr.ip() == Ipv4Addr::LOCALHOST
+                    && let Ok(l) = TcpListener::bind((Ipv6Addr::LOCALHOST, addr.port())).await
+                {
+                    all.push(l);
+                }
+                return Ok(all);
+            }
+            Err(e) => last = format!("{addr}: {e}"),
+        }
+    }
+    Err(format!(
+        "cannot start the proxy ({last}); choose an address with --edge"
+    ))
+}
+
 fn default_data_dir() -> PathBuf {
     let env = |k: &str| {
         std::env::var_os(k)
@@ -172,15 +249,19 @@ fn default_data_dir() -> PathBuf {
 fn usage() -> String {
     format!(
         "berthd {VERSION}\n\n\
-         usage: berthd [--listen <addr>] [--data <dir>]\n\n  \
+         usage: berthd [--listen <addr>] [--edge <addr>|off] [--data <dir>]\n\n  \
          --listen <addr>   address to bind, default {DEFAULT_LISTEN} (env BERTH_LISTEN)\n  \
-         --data <dir>      where berthd keeps its database (env BERTH_DATA)\n"
+         --edge <addr>     address of the proxy that serves apps by name (env BERTH_EDGE);\n                    \
+         default {}, or {} when that is taken\n  \
+         --data <dir>      where berthd keeps its database (env BERTH_DATA)\n",
+        DEFAULT_EDGE[0], DEFAULT_EDGE[1]
     )
 }
 
 fn parse_args(args: Vec<String>) -> Command {
     let mut listen = std::env::var("BERTH_LISTEN").unwrap_or_else(|_| DEFAULT_LISTEN.into());
     let mut data_dir = std::env::var_os("BERTH_DATA").map(PathBuf::from);
+    let mut edge = std::env::var("BERTH_EDGE").unwrap_or_default();
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -192,15 +273,15 @@ fn parse_args(args: Vec<String>) -> Command {
                 print!("{}", usage());
                 return Command::Exit(ExitCode::SUCCESS);
             }
-            "--listen" | "--data" => {
+            "--listen" | "--data" | "--edge" => {
                 let Some(v) = it.next() else {
                     eprintln!("berthd: {arg} needs a value");
                     return Command::Exit(ExitCode::from(2));
                 };
-                if arg == "--listen" {
-                    listen = v;
-                } else {
-                    data_dir = Some(PathBuf::from(v));
+                match arg.as_str() {
+                    "--listen" => listen = v,
+                    "--edge" => edge = v,
+                    _ => data_dir = Some(PathBuf::from(v)),
                 }
             }
             other => {
@@ -216,8 +297,23 @@ fn parse_args(args: Vec<String>) -> Command {
             return Command::Exit(ExitCode::from(2));
         }
     };
+    let edge = match edge.as_str() {
+        "" => EdgeOption::Default,
+        "off" => EdgeOption::Off,
+        a => match a.parse() {
+            Ok(a) => EdgeOption::At(a),
+            Err(_) => {
+                eprintln!(
+                    "berthd: --edge takes off or an address like {}",
+                    DEFAULT_EDGE[0]
+                );
+                return Command::Exit(ExitCode::from(2));
+            }
+        },
+    };
     Command::Run(Options {
         listen,
+        edge,
         data_dir: data_dir.unwrap_or_else(default_data_dir),
     })
 }
@@ -274,6 +370,19 @@ mod tests {
         let o = run(&["--listen", "127.0.0.1:8080", "--data", "x"]).unwrap();
         assert_eq!(o.listen, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(o.data_dir, PathBuf::from("x"));
+    }
+
+    #[test]
+    fn edge_flag() {
+        assert_eq!(
+            run(&["--edge", "off"]).map(|o| o.edge),
+            Some(EdgeOption::Off)
+        );
+        assert_eq!(
+            run(&["--edge", "0.0.0.0:80"]).map(|o| o.edge),
+            Some(EdgeOption::At("0.0.0.0:80".parse().unwrap()))
+        );
+        assert!(run(&["--edge", "80"]).is_none());
     }
 
     #[test]

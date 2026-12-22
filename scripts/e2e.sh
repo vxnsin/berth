@@ -8,6 +8,8 @@ BERTH_DATA=$(mktemp -d)
 export BERTH_DATA
 export BERTH_CONFIG="$BERTH_DATA/cli.json"
 export BERTH_PASSWORD=e2e-harbor-password
+edge=127.0.0.1:18100
+export BERTH_EDGE=$edge
 berth="$bin/berth"
 app_url=http://127.0.0.1:18080
 
@@ -58,6 +60,20 @@ list=$("$berth" ls)
 echo "$list"
 grep -Eq '^web +running' <<<"$list" || fail "web is not running in berth ls"
 
+say "the proxy serves the app by name"
+grep -q "http://web.localhost:18100" <<<"$list" || fail "ls does not show the name"
+via() { curl -s --max-time 5 -H "Host: $1" "http://$edge$2"; }
+code_of() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Host: $1" "http://$edge/"; }
+via web.localhost / | grep -q "Name: first" || fail "web.localhost does not reach the app"
+via web.localhost / | grep -q "X-Forwarded-For: 127.0.0.1" || fail "no X-Forwarded-For"
+via berth.localhost /api/health | grep -q '"version"' || fail "berth.localhost is not the dashboard"
+[ "$(code_of nope.localhost)" = 404 ] || fail "an unknown name did not answer 404"
+
+say "the proxy passes WebSockets"
+ws=$(curl -s -i -N --max-time 3 -H "Host: web.localhost" -H "Connection: Upgrade" -H "Upgrade: websocket" \
+  -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" "http://$edge/echo" | head -n1 | tr -d '\r' || true)
+grep -q " 101 " <<<"$ws" || fail "WebSocket upgrade answered '$ws'"
+
 say "logs"
 logs=$("$berth" logs web)
 echo "$logs"
@@ -76,6 +92,7 @@ grep -q "^80/tcp -> 127.0.0.1:18080$" <<<"$ports" || fail "port is not bound to 
 say "stop"
 "$berth" stop web
 if curl -fsS --max-time 2 "$app_url" >/dev/null 2>&1; then fail "web still answers after stop"; fi
+[ "$(code_of web.localhost)" = 503 ] || fail "the proxy does not say that web is stopped"
 
 say "start and restart"
 "$berth" start web
@@ -182,6 +199,15 @@ say "export prints the project as berth.yml, and new writes one"
 "$berth" new "$cmp" --name fromcompose
 "$berth" validate "$cmp" || fail "berth new wrote an invalid berth.yml"
 if "$berth" new "$cmp" --name fromcompose 2>/dev/null; then fail "new overwrote berth.yml without --force"; fi
+
+say "a domain in berth.yml reaches the service without a new container"
+before=$(docker inspect -f '{{.Id}}' berth-fromcompose-web)
+sed -i 's/^    port: 80$/    port: 80\n    domains: [composed.example.com]/' "$cmp/berth.yml"
+"$berth" up "$cmp" | grep -q "http://composed.example.com:18100" || fail "up did not print the domain"
+via composed.example.com / | grep -q "Name: composed" || fail "the domain does not reach the service"
+via fromcompose.localhost / | grep -q "Name: composed" || fail "the project name does not reach its only service"
+[ "$(docker inspect -f '{{.Id}}' berth-fromcompose-web)" = "$before" ] || fail "a new domain replaced the container"
 "$berth" down fromcompose
+[ "$(code_of composed.example.com)" = 404 ] || fail "the domain still routes after down"
 
 say "ok"

@@ -1,0 +1,548 @@
+//! The proxy in front of the apps: it picks one by the Host header and forwards HTTP and WebSockets.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use axum::http::{Method, StatusCode, Uri, Version};
+use axum::response::{Html, IntoResponse, Response};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tower::ServiceExt;
+
+use crate::store::{App, Desired};
+
+pub const DASHBOARD_HOST: &str = "berth.localhost";
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+const HOP_BY_HOP: [HeaderName; 7] = [
+    header::CONNECTION,
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TRAILER,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+    HeaderName::from_static("keep-alive"),
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    pub app: String,
+    pub port: u16,
+    pub running: bool,
+    /// `.localhost` names answer only to this machine, whatever the proxy listens on.
+    pub local: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Routes {
+    by_host: HashMap<String, Route>,
+    by_app: HashMap<String, Vec<String>>,
+}
+
+impl Routes {
+    pub fn build(apps: &[App]) -> Routes {
+        let mut routes = Routes::default();
+        let published: Vec<&App> = apps
+            .iter()
+            .filter(|a| a.port.is_some() && a.host_port.is_some())
+            .collect();
+        for a in &published {
+            for d in &a.extra.domains {
+                routes.add(d.clone(), a, false);
+            }
+        }
+        // An app's own name wins over a project of the same name.
+        let mut projects: BTreeMap<&str, Vec<&App>> = BTreeMap::new();
+        for a in &published {
+            if let Some(p) = &a.project {
+                projects.entry(p).or_default().push(a);
+            }
+        }
+        for (project, members) in projects {
+            if published.iter().any(|a| a.name == project) {
+                continue;
+            }
+            let named = |n: &str| {
+                members
+                    .iter()
+                    .find(|a| a.service.as_deref() == Some(n))
+                    .copied()
+            };
+            let main = match members.as_slice() {
+                [only] => Some(*only),
+                _ => named("web").or_else(|| named("app")),
+            };
+            if let Some(a) = main {
+                routes.add(format!("{project}.localhost"), a, true);
+            }
+        }
+        for a in &published {
+            routes.add(format!("{}.localhost", a.name), a, true);
+        }
+        routes
+    }
+
+    fn add(&mut self, host: String, app: &App, local: bool) {
+        let Some(port) = app.host_port else { return };
+        if host == DASHBOARD_HOST || self.by_host.contains_key(&host) {
+            return;
+        }
+        self.by_app
+            .entry(app.name.clone())
+            .or_default()
+            .push(host.clone());
+        self.by_host.insert(
+            host,
+            Route {
+                app: app.name.clone(),
+                port,
+                running: app.desired == Desired::Running,
+                local,
+            },
+        );
+    }
+
+    pub fn find(&self, host: &str, from_here: bool) -> Option<&Route> {
+        self.by_host.get(host).filter(|r| from_here || !r.local)
+    }
+
+    pub fn hosts(&self, app: &str) -> &[String] {
+        self.by_app.get(app).map_or(&[], Vec::as_slice)
+    }
+}
+
+pub fn url(host: &str, port: u16) -> String {
+    if port == 80 {
+        format!("http://{host}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
+
+struct Edge {
+    routes: Box<dyn Fn() -> Arc<Routes> + Send + Sync>,
+    dashboard: Router,
+    client: Client<HttpConnector, Body>,
+}
+
+pub fn router(
+    routes: impl Fn() -> Arc<Routes> + Send + Sync + 'static,
+    dashboard: Router,
+) -> Router {
+    let mut connector = HttpConnector::new();
+    connector.set_connect_timeout(Some(Duration::from_secs(5)));
+    connector.set_nodelay(true);
+    // No idle connections: a host port can belong to another container a moment later.
+    let client = Client::builder(TokioExecutor::new())
+        .pool_max_idle_per_host(0)
+        .build(connector);
+    Router::new().fallback(handle).with_state(Arc::new(Edge {
+        routes: Box::new(routes),
+        dashboard,
+        client,
+    }))
+}
+
+/// The host a request is for: lower case, without port or trailing dot.
+fn host_of(req: &Request) -> Option<String> {
+    let raw = match req.headers().get(header::HOST) {
+        Some(h) => h.to_str().ok()?,
+        None => req.uri().authority()?.as_str(),
+    };
+    let host = match raw.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => raw,
+    };
+    Some(host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+async fn handle(
+    State(edge): State<Arc<Edge>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+) -> Response {
+    let peer = peer.ip().to_canonical();
+    let from_here = peer.is_loopback() && !came_through_proxy(req.headers());
+    let Some(host) = host_of(&req) else {
+        return page(StatusCode::BAD_REQUEST, "This request names no host.");
+    };
+    if from_here && host == DASHBOARD_HOST {
+        return edge
+            .dashboard
+            .clone()
+            .oneshot(req)
+            .await
+            .unwrap_or_else(|e| match e {});
+    }
+    let routes = (edge.routes)();
+    let Some(route) = routes.find(&host, from_here) else {
+        return page(StatusCode::NOT_FOUND, "No app answers to this name.");
+    };
+    if !route.running {
+        return page(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("{} is stopped.", route.app),
+        );
+    }
+    match forward(&edge.client, req, route.port, peer, &host).await {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("berthd: proxy to {}: {e}", route.app);
+            page(
+                StatusCode::BAD_GATEWAY,
+                &format!("{} does not answer.", route.app),
+            )
+        }
+    }
+}
+
+/// A TLS proxy on this machine connects from loopback on behalf of anyone.
+fn came_through_proxy(headers: &HeaderMap) -> bool {
+    headers.contains_key(X_FORWARDED_FOR)
+        || headers.contains_key(header::FORWARDED)
+        || headers.contains_key("x-real-ip")
+}
+
+fn page(status: StatusCode, text: &str) -> Response {
+    let html = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>{0}</title>\
+         <style>body{{background:#000;color:#ddd;font:15px monospace;padding:12vh 8vw}}b{{color:#ff2a2a}}</style>\
+         <p><b>{0}</b> {text}</p>\n",
+        status.as_u16()
+    );
+    (status, Html(html)).into_response()
+}
+
+fn upgrade_of(headers: &HeaderMap) -> Option<HeaderValue> {
+    let asked = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
+    headers.get(header::UPGRADE).filter(|_| asked).cloned()
+}
+
+/// Drops headers that concern only one connection, including those `Connection` lists.
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let listed: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|t| t.trim().parse().ok())
+        .collect();
+    for h in listed.iter().chain(&HOP_BY_HOP) {
+        headers.remove(h);
+    }
+}
+
+fn set_upgrade(headers: &mut HeaderMap, protocol: HeaderValue) {
+    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(header::UPGRADE, protocol);
+}
+
+/// Forwarded headers from another machine could be made up; only a proxy on this one may set them.
+fn set_forwarded(headers: &mut HeaderMap, peer: IpAddr, host: &str) {
+    let trusted = peer.is_loopback();
+    let mut chain = peer.to_string();
+    if trusted && let Some(before) = headers.get(X_FORWARDED_FOR).and_then(|v| v.to_str().ok()) {
+        chain = format!("{before}, {chain}");
+    }
+    if let Ok(v) = HeaderValue::from_str(&chain) {
+        headers.insert(X_FORWARDED_FOR, v);
+    }
+    if !trusted || !headers.contains_key(X_FORWARDED_PROTO) {
+        headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static("http"));
+    }
+    if !trusted || !headers.contains_key(X_FORWARDED_HOST) {
+        let v = headers
+            .get(header::HOST)
+            .cloned()
+            .or_else(|| HeaderValue::from_str(host).ok());
+        if let Some(v) = v {
+            headers.insert(X_FORWARDED_HOST, v);
+        }
+    }
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+async fn forward(
+    client: &Client<HttpConnector, Body>,
+    mut req: Request,
+    port: u16,
+    peer: IpAddr,
+    host: &str,
+) -> Result<Response, BoxError> {
+    if req.method() == Method::CONNECT {
+        return Ok(page(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "CONNECT is not supported.",
+        ));
+    }
+    let upgrade = upgrade_of(req.headers());
+    let incoming = upgrade.is_some().then(|| hyper::upgrade::on(&mut req));
+
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let mut out = Request::new(body);
+    *out.method_mut() = parts.method;
+    *out.version_mut() = Version::HTTP_11;
+    *out.uri_mut() = format!("http://127.0.0.1:{port}{path}").parse::<Uri>()?;
+    *out.headers_mut() = parts.headers;
+    strip_hop_by_hop(out.headers_mut());
+    set_forwarded(out.headers_mut(), peer, host);
+    if !out.headers().contains_key(header::HOST) {
+        out.headers_mut()
+            .insert(header::HOST, HeaderValue::from_str(host)?);
+    }
+    if let Some(p) = upgrade {
+        set_upgrade(out.headers_mut(), p);
+    }
+
+    let mut res = client.request(out).await?;
+    if res.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let (Some(incoming), Some(protocol)) = (incoming, upgrade_of(res.headers())) else {
+            return Err("the app switched protocols without being asked".into());
+        };
+        let outgoing = hyper::upgrade::on(&mut res);
+        tokio::spawn(async move {
+            if let (Ok(a), Ok(b)) = tokio::join!(incoming, outgoing) {
+                let (mut a, mut b) = (TokioIo::new(a), TokioIo::new(b));
+                let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+            }
+        });
+        let mut headers = std::mem::take(res.headers_mut());
+        strip_hop_by_hop(&mut headers);
+        set_upgrade(&mut headers, protocol);
+        let mut switched = StatusCode::SWITCHING_PROTOCOLS.into_response();
+        *switched.headers_mut() = headers;
+        return Ok(switched);
+    }
+    let (mut parts, body) = res.into_parts();
+    parts.version = Version::HTTP_11;
+    strip_hop_by_hop(&mut parts.headers);
+    Ok(Response::from_parts(parts, Body::new(body)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::{any, get};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn app(name: &str, project: Option<&str>, port: u16) -> App {
+        App {
+            name: name.into(),
+            port: Some(80),
+            host_port: Some(port),
+            project: project.map(Into::into),
+            service: project.map(|p| name[p.len() + 1..].into()),
+            ..Default::default()
+        }
+    }
+
+    async fn serve(router: Router) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let service = router.into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(l, service).await.unwrap() });
+        port
+    }
+
+    async fn edge(apps: Vec<App>) -> u16 {
+        let routes = Arc::new(Routes::build(&apps));
+        let dashboard = Router::new().route("/", get(|| async { "dashboard" }));
+        serve(router(move || routes.clone(), dashboard)).await
+    }
+
+    async fn send(port: u16, request: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    async fn fetch(port: u16, host: &str, headers: &str) -> String {
+        send(
+            port,
+            &format!("GET /a?b=1 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{headers}\r\n"),
+        )
+        .await
+    }
+
+    #[test]
+    fn names_of_apps_and_projects() {
+        let mut shop = app("shop-web", Some("shop"), 1);
+        shop.extra.domains = vec!["shop.example.com".into()];
+        let r = Routes::build(&[
+            shop,
+            app("shop-admin", Some("shop"), 2),
+            app("solo-api", Some("solo"), 3),
+            app("two-a", Some("two"), 4),
+            app("two-b", Some("two"), 5),
+            app("berth", None, 6),
+            App {
+                name: "db".into(),
+                port: Some(5432),
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(
+            r.hosts("shop-web"),
+            ["shop.example.com", "shop.localhost", "shop-web.localhost"]
+        );
+        assert_eq!(r.hosts("shop-admin"), ["shop-admin.localhost"]);
+        assert_eq!(
+            r.hosts("solo-api"),
+            ["solo.localhost", "solo-api.localhost"]
+        );
+        assert!(r.find("two.localhost", true).is_none());
+        assert!(r.hosts("berth").is_empty());
+        assert!(r.hosts("db").is_empty());
+
+        assert!(r.find("shop.localhost", false).is_none());
+        assert_eq!(r.find("shop.example.com", false).unwrap().port, 1);
+    }
+
+    #[test]
+    fn an_app_keeps_its_name_against_a_project() {
+        let r = Routes::build(&[app("shop-web", Some("shop"), 1), app("shop", None, 2)]);
+        assert_eq!(r.find("shop.localhost", true).unwrap().app, "shop");
+    }
+
+    #[tokio::test]
+    async fn forwards_by_host_and_sets_headers() {
+        let echo = |req: Request| async move {
+            let h = |n: &str| {
+                req.headers()
+                    .get(n)
+                    .map_or("-", |v| v.to_str().unwrap())
+                    .to_owned()
+            };
+            format!(
+                "uri={} host={} for={} proto={} secret={}",
+                req.uri(),
+                h("host"),
+                h("x-forwarded-for"),
+                h("x-forwarded-proto"),
+                h("x-secret")
+            )
+        };
+        let upstream = serve(Router::new().fallback(any(echo))).await;
+        let mut stopped = app("off", None, 1);
+        stopped.desired = Desired::Stopped;
+        let mut web = app("web", None, upstream);
+        web.extra.domains = vec!["web.example.com".into()];
+        let port = edge(vec![web, stopped, app("dead", None, 1)]).await;
+
+        let res = fetch(port, "WEB.localhost:7080", "").await;
+        assert!(
+            res.contains("uri=/a?b=1 host=WEB.localhost:7080 for=127.0.0.1 proto=http secret=-"),
+            "{res}"
+        );
+        let res = fetch(
+            port,
+            "web.example.com",
+            "X-Forwarded-For: 9.9.9.9\r\nX-Forwarded-Proto: https\r\nConnection: x-secret\r\nX-Secret: 1\r\n",
+        )
+        .await;
+        assert!(
+            res.contains("for=9.9.9.9, 127.0.0.1 proto=https secret=-"),
+            "{res}"
+        );
+        assert!(
+            fetch(port, "nope.localhost", "")
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        assert!(
+            fetch(port, "off.localhost", "")
+                .await
+                .starts_with("HTTP/1.1 503")
+        );
+        assert!(
+            fetch(port, "dead.localhost", "")
+                .await
+                .starts_with("HTTP/1.1 502")
+        );
+        for h in [
+            "X-Forwarded-For: 9.9.9.9",
+            "Forwarded: for=9.9.9.9",
+            "X-Real-IP: 9.9.9.9",
+        ] {
+            for host in ["berth.localhost", "web.localhost"] {
+                let res = fetch(port, host, &format!("{h}\r\n")).await;
+                assert!(res.starts_with("HTTP/1.1 404"), "{host} {h}: {res}");
+            }
+        }
+        let dash = send(
+            port,
+            "GET / HTTP/1.1\r\nHost: berth.localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(dash.ends_with("dashboard"), "{dash}");
+    }
+
+    #[test]
+    fn forwarded_headers_from_other_machines_are_replaced() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("a.example"));
+        for name in [X_FORWARDED_FOR, X_FORWARDED_PROTO, X_FORWARDED_HOST] {
+            h.insert(name, HeaderValue::from_static("fake"));
+        }
+        set_forwarded(&mut h, "192.168.1.5".parse().unwrap(), "a.example");
+        assert_eq!(h[X_FORWARDED_FOR], "192.168.1.5");
+        assert_eq!(h[X_FORWARDED_PROTO], "http");
+        assert_eq!(h[X_FORWARDED_HOST], "a.example");
+    }
+
+    #[tokio::test]
+    async fn passes_websocket_upgrades_through() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(s.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_lowercase();
+            assert!(head.contains("upgrade: websocket"), "{head}");
+            s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: x\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0; 4];
+            s.read_exact(&mut buf).await.unwrap();
+            buf.reverse();
+            s.write_all(&buf).await.unwrap();
+        });
+        let port = edge(vec![app("ws", None, upstream)]).await;
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /ws HTTP/1.1\r\nHost: ws.localhost\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap().to_lowercase();
+        assert!(head.starts_with("http/1.1 101"), "{head}");
+        assert!(head.contains("sec-websocket-accept: x"), "{head}");
+        s.write_all(b"ping").await.unwrap();
+        let mut buf = [0; 4];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"gnip");
+    }
+}

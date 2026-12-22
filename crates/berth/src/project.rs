@@ -188,6 +188,17 @@ pub fn up(client: &Client, args: &[String]) -> Out {
         follow_titled(client, j.job, true)?;
     }
     println!("\n{} is up", file.name);
+    #[derive(Deserialize)]
+    struct Deployed {
+        apps: Vec<crate::AppView>,
+    }
+    if let Ok(p) = client.get::<Deployed>(&format!("/api/projects/{}", file.name)) {
+        for a in p.apps {
+            for url in a.addresses() {
+                println!("  {url}");
+            }
+        }
+    }
     Ok(())
 }
 

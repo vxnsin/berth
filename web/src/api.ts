@@ -5,6 +5,7 @@ export type Health = {
   target: string;
   uptime_secs: number;
   data_dir: string;
+  edge?: string;
   runtime: { driver: string; ok: boolean; version?: string; os?: string; error?: string };
 };
 
@@ -20,6 +21,7 @@ export type App = {
   status: string;
   container: string | null;
   url: string | null;
+  urls: string[];
   project: string | null;
   service: string | null;
   expose: "local" | "internal";
@@ -31,6 +33,9 @@ export type App = {
   cpus?: number;
   built: boolean;
 };
+
+/** The app's address by name, or its port on this machine while the proxy is off. */
+export const addressOf = (a: App) => a.urls[0] ?? a.url;
 
 export type Project = {
   name: string;

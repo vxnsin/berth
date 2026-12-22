@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { api, useLive } from "../api";
+import { addressOf, api, useLive } from "../api";
 import { useMe } from "../auth";
 import { Link, navigate } from "../router";
 import { Box, Status, ago } from "../ui";
@@ -180,9 +180,9 @@ export function ProjectDetail({ name }: { name: string }) {
                     </td>
                     <td className="m">{x.built ? <span className="d">built from source</span> : x.image}</td>
                     <td>
-                      {x.url ? (
-                        <a href={x.url} target="_blank" rel="noreferrer" className="p">
-                          {x.url.replace("http://", "")}
+                      {addressOf(x) ? (
+                        <a href={addressOf(x) ?? ""} target="_blank" rel="noreferrer" className="p">
+                          {addressOf(x)?.replace("http://", "")}
                         </a>
                       ) : x.expose === "internal" ? (
                         <span className="d">
