@@ -16,6 +16,8 @@ cleanup() {
   docker rm -f berth-web berth-broken berth-hello-web berth-hello-api >/dev/null 2>&1 || true
   docker volume rm berth-hello_data >/dev/null 2>&1 || true
   docker network rm berth-hello >/dev/null 2>&1 || true
+  docker rm -f berth-fromcompose-web >/dev/null 2>&1 || true
+  docker network rm berth-fromcompose >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -155,5 +157,31 @@ say "down --volumes removes everything"
 [ -z "$(docker ps -aq --filter label=berth.managed=true)" ] || fail "containers left after down"
 if docker volume inspect berth-hello_data >/dev/null 2>&1; then fail "volume left after down --volumes"; fi
 if docker network inspect berth-hello >/dev/null 2>&1; then fail "network left after down"; fi
+
+say "berth up reads a compose.yml when there is no berth.yml"
+cmp="$BERTH_DATA/fromcompose"
+mkdir -p "$cmp"
+cat >"$cmp/compose.yml" <<'YML'
+services:
+  web:
+    image: traefik/whoami
+    ports: ["18090:80"]
+    environment:
+      WHOAMI_NAME: composed
+    restart: unless-stopped
+    privileged: true
+YML
+out=$("$berth" up "$cmp")
+echo "$out"
+grep -q "using compose.yml" <<<"$out" || fail "up did not say it used compose.yml"
+grep -q "left out 'privileged'" <<<"$out" || fail "up did not name the left-out key"
+curl -fsS http://127.0.0.1:18090 | grep -q "Name: composed" || fail "the compose service does not answer"
+
+say "export prints the project as berth.yml, and new writes one"
+"$berth" export fromcompose | grep -q "WHOAMI_NAME: composed" || fail "export lacks the env"
+"$berth" new "$cmp" --name fromcompose
+"$berth" validate "$cmp" || fail "berth new wrote an invalid berth.yml"
+if "$berth" new "$cmp" --name fromcompose 2>/dev/null; then fail "new overwrote berth.yml without --force"; fi
+"$berth" down fromcompose
 
 say "ok"

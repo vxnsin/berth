@@ -48,6 +48,7 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
   const [job, setJob] = useState<Job | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [yml, setYml] = useState<string | null>(null);
   const logBox = useRef<HTMLPreElement>(null);
   const stick = useRef(true);
 
@@ -146,6 +147,21 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
                 )}
               </>
             )}
+            {!inProject && (
+              <button
+                className="btn"
+                onClick={() =>
+                  yml !== null
+                    ? setYml(null)
+                    : api
+                        .exportApp(name)
+                        .then(setYml)
+                        .catch((e) => setError(e instanceof Error ? e.message : String(e)))
+                }
+              >
+                {yml === null ? "berth.yml" : "hide berth.yml"}
+              </button>
+            )}
             <span className="spacer" />
             {inProject && <span className="d">part of {a.project}: change it in berth.yml</span>}
             {!can("delete") || inProject ? null : confirmDelete ? (
@@ -165,6 +181,11 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
             )}
           </div>
           {error && <div className="r pad0">{error}</div>}
+          {yml !== null && (
+            <Box title="berth.yml" right={<span className="d">save it next to your code, then berth up</span>}>
+              <pre className="yml">{yml}</pre>
+            </Box>
+          )}
 
           <div className="grid2">
             <Box title="app">

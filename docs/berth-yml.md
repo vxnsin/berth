@@ -84,3 +84,47 @@ berthd encrypts each value with ChaCha20-Poly1305. The key is `secrets.key` in i
 `berth up` builds what needs building and then deploys every service in `depends_on` order, one after another. If one fails, `berth up` skips the deploys after it and reports the failure. berthd stores the new settings either way, and its regular check every 15 seconds keeps bringing each service to them, like any other app. A service that disappeared from berth.yml is removed. Running `berth up` again without changes leaves the containers alone.
 
 Apps of a project are changed through berth.yml: `berth deploy` and `berth rm` refuse them, while `start`, `stop`, `restart` and `logs` work as for any app.
+
+## From compose.yml, werft.yml or a Dockerfile
+
+`berth new` looks at a folder and writes a berth.yml: from `werft.yml` if there is one, otherwise from `compose.yaml`, `compose.yml`, `docker-compose.yml` or `docker-compose.yaml`, otherwise from a `Dockerfile`, and with none of those it writes a starting point that runs nginx. It asks for the project name (or takes `--name`) and does not overwrite an existing berth.yml without `--force`. When a folder has no berth.yml, `berth up` makes the same translation on the fly and deploys it, so a compose project needs no changes beyond setting its secrets.
+
+Anything without a counterpart in berth is listed, both on the terminal and as comments at the top of the new berth.yml.
+
+### compose.yml
+
+| compose | berth.yml |
+| --- | --- |
+| `image`, `build` (`context`, `dockerfile`, `args`), `command` | the same fields |
+| `ports` | the first TCP port becomes `port` and its published port `host_port`; further ports stay reachable inside the project; UDP ports are left out |
+| no `ports` | `expose: internal`, with `port` from `expose` if given |
+| `environment` | `env`. `${VAR:-default}` takes the default. A value that compose fills in from the shell is listed. |
+| `env_file`, and `${VAR}` for a variable in `.env` | `secrets`, with the `berth secrets set` commands to run; values are never copied into berth.yml |
+| `volumes` | named volumes keep their name; host folders like `./data` become a named volume, since berth mounts no host folders |
+| `depends_on` | the same, as a list |
+| `healthcheck` with an `http://localhost…` URL | `health.http`, with a timeout from `start_period`, `interval` and `retries` |
+| `deploy.resources.limits`, `mem_limit`, `cpus` | `resources` |
+| `deploy.replicas`, `networks`, `privileged`, `entrypoint` and other keys | listed as left out |
+
+Service names are made berth-compatible: `wiki_app` becomes `wiki-app`, and `depends_on` follows.
+
+### werft.yml
+
+| werft.yml | berth.yml |
+| --- | --- |
+| `name` | `name`; the service is called `app` |
+| `questions` of type `password`, `secret: true` or with `generate` | `secrets`; for generated ones berth prints an `openssl rand` command to make a value |
+| other `questions` | `env` with their default; a question without a default is listed |
+| `config.env` | `env`, with `{{ .werft_shared }}` and `{{ .werft_current }}` as `/app` |
+| `shared` | volumes mounted under `/app` |
+| `install`, `requires.apt`, `requires.commands` | `Dockerfile.berth`: a base image that matches the commands (Python, Node, Go, Java or Debian), the apt packages, then every install step as `RUN` |
+| `runtime: systemd` or `screen` | the start command as `CMD` in `Dockerfile.berth`, with answers as `${VARIABLES}` |
+| `runtime: compose` | the compose file it names, translated as above, with werft's secrets filled in |
+| `health.http`, `health.timeout` | `health` |
+| `source`, `update`, `hooks`, `config.templates`, `health.cmd` | listed as left out |
+
+`berth up` sends `Dockerfile.berth` with the build context even when it is not on disk.
+
+## Exporting
+
+`berth export <name>` prints the berth.yml of a project, or writes one for an app deployed with `berth deploy` (`-o file` saves it). The dashboard shows the same file under "berth.yml" on an app's page. An exported app becomes the service `app` of a project with the app's name, so `berth up` creates `<name>-app`; remove the old app with `berth rm` if the project should replace it.

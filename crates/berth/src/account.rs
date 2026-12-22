@@ -81,7 +81,7 @@ pub(crate) fn ago(ts: i64) -> String {
     format!("{} ago", span(now() - ts))
 }
 
-fn ask(label: &str) -> Result<String, Fail> {
+pub(crate) fn ask(label: &str) -> Result<String, Fail> {
     if !io::stdin().is_terminal() {
         return Err(Fail(format!("{label} is needed; pass it as an option")));
     }

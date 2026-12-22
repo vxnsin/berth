@@ -896,6 +896,62 @@ impl<R: Runtime> Engine<R> {
         Ok((file, jobs))
     }
 
+    /// The berth.yml of an app: its project's file, or one written from a standalone app.
+    pub fn export(&self, name: &str) -> Result<String, EngineError> {
+        let app = self
+            .store
+            .get(name)?
+            .ok_or_else(|| EngineError::NotFound(format!("no app named '{name}'")))?;
+        if let Some(project) = &app.project
+            && let Some(p) = self.store.project(project)?
+        {
+            return Ok(p.file);
+        }
+        let memory = app.extra.memory.map(|b| {
+            let mib = (b + (1 << 20) - 1) >> 20;
+            if mib % 1024 == 0 {
+                format!("{}g", mib / 1024)
+            } else {
+                format!("{mib}m")
+            }
+        });
+        let service = berth_spec::Service {
+            image: Some(app.image.clone()),
+            command: app.extra.command.clone().map(berth_spec::Command::Exec),
+            port: app.port,
+            host_port: app.host_port,
+            env: app
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), berth_spec::Scalar::Text(v.clone())))
+                .collect(),
+            secrets: app.extra.secrets.clone(),
+            volumes: app.extra.volumes.clone(),
+            health: app.extra.health.clone(),
+            resources: (memory.is_some() || app.extra.cpus.is_some()).then_some(
+                berth_spec::Resources {
+                    memory,
+                    cpus: app.extra.cpus,
+                },
+            ),
+            ..Default::default()
+        };
+        let converted = berth_spec::convert::Converted {
+            file: berth_spec::BerthFile {
+                schema: berth_spec::SCHEMA_VERSION,
+                name: app.name.clone(),
+                services: BTreeMap::from([("app".to_owned(), service)]),
+            },
+            source: format!(
+                "Written by berth from the app '{name}'. berth up deploys it as '{}-app'; remove '{name}' with berth rm first if it should replace it.",
+                app.name
+            ),
+            notes: Vec::new(),
+            extra_files: Vec::new(),
+        };
+        Ok(berth_spec::convert::to_yaml(&converted))
+    }
+
     /// Whether deploying `file` would remove services the project has now.
     pub fn removes_services(&self, name: &str, file: &str) -> Result<bool, EngineError> {
         let Ok(file) = berth_spec::parse(file) else {
@@ -2030,6 +2086,25 @@ services:
             e.down_project("shop", false),
             Err(EngineError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn export_writes_a_berth_yml_that_parses() {
+        let e = engine();
+        let mut i = input("web", "nginx:alpine");
+        i.env.insert("MODE".into(), "prod".into());
+        e.apply(i).unwrap();
+        let text = e.export("web").unwrap();
+        let f = berth_spec::parse(&text).unwrap_or_else(|p| panic!("{text}\n{p:?}"));
+        assert_eq!(f.name, "web");
+        let app = &f.services["app"];
+        assert_eq!(app.image.as_deref(), Some("nginx:alpine"));
+        assert_eq!(app.port, Some(80));
+        assert_eq!(app.env["MODE"].to_string(), "prod");
+        assert!(matches!(e.export("nope"), Err(EngineError::NotFound(_))));
+
+        shop_running(&e).await;
+        assert!(e.export("shop-web").unwrap().contains("name: shop"));
     }
 
     #[tokio::test]

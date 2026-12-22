@@ -130,6 +130,12 @@ export const api = {
   action: (name: string, action: "start" | "stop" | "restart") =>
     call<{ job: number }>("POST", `/api/apps/${encodeURIComponent(name)}/${action}`),
   remove: (name: string) => call<{ job: number }>("DELETE", `/api/apps/${encodeURIComponent(name)}`),
+  exportApp: async (name: string) => {
+    const res = await fetch(`/api/apps/${encodeURIComponent(name)}/export`).catch(() => null);
+    if (!res) throw new ApiError("berthd is not reachable");
+    if (!res.ok) throw new ApiError(`berthd answered ${res.status}`, res.status);
+    return res.text();
+  },
   projects: () => call<Project[]>("GET", "/api/projects"),
   project: (name: string) => call<Project>("GET", `/api/projects/${encodeURIComponent(name)}`),
   down: (name: string, volumes: boolean) =>

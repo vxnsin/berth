@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::account::{ago, flag};
+use crate::account::{ago, ask, flag};
 use crate::client::Client;
+use crate::import;
 use crate::{Fail, Out, api, follow_titled, row};
 
 #[derive(Deserialize)]
@@ -30,14 +31,29 @@ struct SecretMeta {
     updated_at: i64,
 }
 
+/// The first argument that is neither an option nor the value of one.
+fn positional<'a>(args: &'a [String], with_value: &[&str]) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if with_value.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with('-') {
+            return Some(a);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// `-f <file>`, a folder holding berth.yml, or ./berth.yml.
 fn file_from(args: &[String]) -> Result<PathBuf, Fail> {
     if let Some(f) = flag(args, "-f")? {
         return Ok(PathBuf::from(f));
     }
-    let target = args
-        .iter()
-        .find(|a| !a.starts_with('-'))
+    let target = positional(args, &["-f"])
         .map(PathBuf::from)
         .unwrap_or_default();
     if target.as_os_str().is_empty() || target.is_dir() {
@@ -95,11 +111,40 @@ fn size(bytes: u64) -> String {
 
 pub fn up(client: &Client, args: &[String]) -> Out {
     let path = file_from(args)?;
-    let (text, file) = read(&path)?;
     let base = path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    let mut extra = Vec::new();
+    let (text, file) = if path.exists() || flag(args, "-f")?.is_some() {
+        read(&path)?
+    } else {
+        let dir = if base.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &base
+        };
+        let Some((from, c)) = import::convert_dir(dir, None, false)? else {
+            return Err(Fail(format!(
+                "no berth.yml, compose.yml or werft.yml in {}; berth new writes a berth.yml",
+                dir.display()
+            )));
+        };
+        println!("no berth.yml here, using {from}; berth new writes the translation to a file");
+        import::print_notes(&c);
+        extra = c.extra_files.clone();
+        let text = berth_spec::convert::to_yaml(&c);
+        let file = berth_spec::parse(&text).map_err(|p| {
+            Fail(format!(
+                "the translation of {from} is not valid: {}",
+                p.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ))
+        })?;
+        (text, file)
+    };
     let order = berth_spec::order(&file).map_err(|c| Fail(format!("loop: {}", c.join(" → "))))?;
 
     let mut builds = Map::new();
@@ -110,7 +155,13 @@ pub fn up(client: &Client, args: &[String]) -> Out {
         let app = berth_spec::app_name(&file.name, svc);
         println!("\nbuild {app}");
         let dir = base.join(build.context());
-        let packed = crate::context::pack(&dir, build.dockerfile()).map_err(Fail)?;
+        let generated: Vec<(String, String)> = if build.context() == "." {
+            extra.clone()
+        } else {
+            Vec::new()
+        };
+        let packed =
+            crate::context::pack_with(&dir, build.dockerfile(), &generated).map_err(Fail)?;
         row(
             "context",
             &format!("{} files, {}", packed.files, size(packed.bytes)),
@@ -137,6 +188,116 @@ pub fn up(client: &Client, args: &[String]) -> Out {
         follow_titled(client, j.job, true)?;
     }
     println!("\n{} is up", file.name);
+    Ok(())
+}
+
+pub fn new(args: &[String]) -> Out {
+    let force = args.iter().any(|a| a == "--force");
+    let dir = PathBuf::from(positional(args, &["--name"]).unwrap_or("."));
+    if !dir.is_dir() {
+        return Err(Fail(format!("{} is not a folder", dir.display())));
+    }
+    let target = dir.join("berth.yml");
+    if target.exists() && !force {
+        return Err(Fail(format!(
+            "{} already exists; --force overwrites it",
+            target.display()
+        )));
+    }
+    let name = match flag(args, "--name")? {
+        Some(n) => n,
+        None if io::stdin().is_terminal() => {
+            let guess = berth_spec::convert::clean_name(&import::folder_name(&dir));
+            let answer = ask(&format!("project name [{guess}]"))?;
+            if answer.is_empty() { guess } else { answer }
+        }
+        None => import::folder_name(&dir),
+    };
+    let (from, c) = match import::convert_dir(&dir, Some(&name), true)? {
+        Some(found) => found,
+        None => (
+            "nothing".into(),
+            berth_spec::convert::Converted {
+                file: berth_spec::BerthFile {
+                    schema: berth_spec::SCHEMA_VERSION,
+                    name: berth_spec::convert::clean_name(&name),
+                    services: [(
+                        "web".to_owned(),
+                        berth_spec::Service {
+                            image: Some("nginx:alpine".into()),
+                            port: Some(80),
+                            ..Default::default()
+                        },
+                    )]
+                    .into(),
+                },
+                source: "Written by berth new as a starting point.".into(),
+                notes: vec![
+                    "no Dockerfile, compose.yml or werft.yml found, so this runs nginx; put your own image or build: . here".into(),
+                ],
+                extra_files: Vec::new(),
+            },
+        ),
+    };
+    let text = berth_spec::convert::to_yaml(&c);
+    if let Err(p) = berth_spec::parse(&text) {
+        let p: Vec<String> = p.iter().map(ToString::to_string).collect();
+        return Err(Fail(format!(
+            "the translation of {from} is not valid: {}",
+            p.join("; ")
+        )));
+    }
+    println!();
+    if from != "nothing" {
+        row("read", &from, "ok");
+    }
+    for (file, content) in &c.extra_files {
+        let path = dir.join(file);
+        if path.exists() && !force {
+            row("kept", file, "exists, --force replaces it");
+            continue;
+        }
+        std::fs::write(&path, content)
+            .map_err(|e| Fail(format!("cannot write {}: {e}", path.display())))?;
+        row("wrote", file, "ok");
+    }
+    std::fs::write(&target, &text)
+        .map_err(|e| Fail(format!("cannot write {}: {e}", target.display())))?;
+    row("wrote", "berth.yml", "ok");
+    import::print_notes(&c);
+    println!(
+        "
+  next: berth up {}",
+        dir.display()
+    );
+    Ok(())
+}
+
+pub fn export(client: &Client, args: &[String]) -> Out {
+    let name = positional(args, &["-o"])
+        .ok_or_else(|| Fail("usage: berth export <project or app> [-o file]".into()))?;
+    #[derive(Deserialize)]
+    struct ProjectFile {
+        file: Option<String>,
+    }
+    let text = match client.get::<ProjectFile>(&format!("/api/projects/{name}")) {
+        Ok(ProjectFile { file: Some(f) }) => f,
+        _ => {
+            let mut reader = api(client, client.stream(&format!("/api/apps/{name}/export")))?;
+            let mut text = String::new();
+            reader
+                .read_to_string(&mut text)
+                .map_err(|e| Fail(format!("export ended early: {e}")))?;
+            text
+        }
+    };
+    match flag(args, "-o")? {
+        Some(out) => {
+            std::fs::write(&out, &text).map_err(|e| Fail(format!("cannot write {out}: {e}")))?;
+            println!("  wrote {out}");
+        }
+        None => print!("{text}"),
+    }
     Ok(())
 }
 
