@@ -66,8 +66,8 @@ pub fn print_notes(c: &Converted) {
     if c.notes.is_empty() {
         return;
     }
-    println!("\n  check these:");
+    say!("\n  check these:");
     for n in &c.notes {
-        println!("    - {n}");
+        say!("    - {n}");
     }
 }

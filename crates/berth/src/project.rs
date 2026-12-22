@@ -90,7 +90,7 @@ pub fn validate(args: &[String]) -> Out {
     let path = file_from(args)?;
     let (_, file) = read(&path)?;
     let services: Vec<&str> = file.services.keys().map(String::as_str).collect();
-    println!(
+    say!(
         "{}: ok, project {} with {} service{} ({})",
         path.display(),
         file.name,
@@ -130,7 +130,7 @@ pub fn up(client: &Client, args: &[String]) -> Out {
                 dir.display()
             )));
         };
-        println!("no berth.yml here, using {from}; berth new writes the translation to a file");
+        say!("no berth.yml here, using {from}; berth new writes the translation to a file");
         import::print_notes(&c);
         extra = c.extra_files.clone();
         let text = berth_spec::convert::to_yaml(&c);
@@ -153,15 +153,20 @@ pub fn up(client: &Client, args: &[String]) -> Out {
             continue;
         };
         let app = berth_spec::app_name(&file.name, svc);
-        println!("\nbuild {app}");
+        say!("\nbuild {app}");
         let dir = base.join(build.context());
         let generated: Vec<(String, String)> = if build.context() == "." {
             extra.clone()
         } else {
             Vec::new()
         };
-        let packed =
-            crate::context::pack_with(&dir, build.dockerfile(), &generated).map_err(Fail)?;
+        let busy = crate::style::busy(
+            &format!("packing {app}"),
+            std::time::Duration::from_millis(300),
+        );
+        let packed = crate::context::pack_with(&dir, build.dockerfile(), &generated);
+        drop(busy);
+        let packed = packed.map_err(Fail)?;
         row(
             "context",
             &format!("{} files, {}", packed.files, size(packed.bytes)),
@@ -187,7 +192,7 @@ pub fn up(client: &Client, args: &[String]) -> Out {
     for j in res.jobs {
         follow_titled(client, j.job, true)?;
     }
-    println!("\n{} is up", file.name);
+    say!("\n{} is up", file.name);
     #[derive(Deserialize)]
     struct Deployed {
         apps: Vec<crate::AppView>,
@@ -195,7 +200,7 @@ pub fn up(client: &Client, args: &[String]) -> Out {
     if let Ok(p) = client.get::<Deployed>(&format!("/api/projects/{}", file.name)) {
         for a in &p.apps {
             for url in a.addresses() {
-                println!("  {url}");
+                say!("  {url}");
             }
         }
         let names: Vec<String> = p.apps.into_iter().map(|a| a.name).collect();
@@ -260,7 +265,7 @@ pub fn new(args: &[String]) -> Out {
             p.join("; ")
         )));
     }
-    println!();
+    say!();
     if from != "nothing" {
         row("read", &from, "ok");
     }
@@ -278,7 +283,7 @@ pub fn new(args: &[String]) -> Out {
         .map_err(|e| Fail(format!("cannot write {}: {e}", target.display())))?;
     row("wrote", "berth.yml", "ok");
     import::print_notes(&c);
-    println!(
+    say!(
         "
   next: berth up {}",
         dir.display()
@@ -300,7 +305,7 @@ pub fn export(client: &Client, args: &[String]) -> Out {
     match flag(args, "-o")? {
         Some(out) => {
             std::fs::write(&out, &text).map_err(|e| Fail(format!("cannot write {out}: {e}")))?;
-            println!("  wrote {out}");
+            say!("  wrote {out}");
         }
         None => print!("{text}"),
     }
@@ -321,7 +326,7 @@ pub fn down(client: &Client, args: &[String]) -> Out {
         follow_titled(client, j.job, true)?;
     }
     if !volumes {
-        println!(
+        say!(
             "\nits volumes (berth-{name}_*) are kept; `docker volume rm` deletes them, or next time use `berth down {name} --volumes`"
         );
     }
@@ -364,7 +369,7 @@ pub fn secrets(client: &Client, args: &[String]) -> Out {
                     &json!({ "value": value }),
                 ),
             )?;
-            println!("  {key} set for {scope}; `berth up` puts it into the containers");
+            say!("  {key} set for {scope}; `berth up` puts it into the containers");
             Ok(())
         }
         Some("rm") => {
@@ -375,7 +380,7 @@ pub fn secrets(client: &Client, args: &[String]) -> Out {
                 client,
                 client.delete_empty(&format!("/api/secrets/{scope}/{key}")),
             )?;
-            println!("  {key} removed from {scope}");
+            say!("  {key} removed from {scope}");
             Ok(())
         }
         Some("ls") => list(client, args.get(1).ok_or_else(usage)?),
@@ -387,12 +392,12 @@ pub fn secrets(client: &Client, args: &[String]) -> Out {
 fn list(client: &Client, scope: &str) -> Out {
     let list: Vec<SecretMeta> = api(client, client.get(&format!("/api/secrets/{scope}")))?;
     if list.is_empty() {
-        println!("{scope} has no secrets; add one with `berth secrets set {scope} KEY`");
+        say!("{scope} has no secrets; add one with `berth secrets set {scope} KEY`");
         return Ok(());
     }
-    println!("{:<28} {:<14} BY", "KEY", "CHANGED");
+    say!("{:<28} {:<14} BY", "KEY", "CHANGED");
     for s in list {
-        println!("{:<28} {:<14} {}", s.key, ago(s.updated_at), s.updated_by);
+        say!("{:<28} {:<14} {}", s.key, ago(s.updated_at), s.updated_by);
     }
     Ok(())
 }

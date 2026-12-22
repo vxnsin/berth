@@ -131,7 +131,7 @@ RELEASE   IMAGE                              WENT LIVE        CHANGES
 $ berth rollback web
 ```
 
-A rollback runs the exact image of that release, even if its tag has moved since, with the settings it had. The image has to be on the machine still. Secrets keep their current values, and data in volumes is not touched. The next `berth up` deploys what berth.yml says again.
+A rollback runs the exact image of that release, even if its tag has moved since, with the settings it had. berth names the images of the last ten releases `berth-release/<app>:<n>`, so Docker keeps them, and removes the name of older ones. After `docker image prune -a` such an image can be gone. Secrets keep their current values, and data in volumes is not touched. The next `berth up` deploys what berth.yml says again.
 
 ### New images
 
@@ -324,6 +324,8 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth down <project>` | remove a project's apps and network, `--volumes` for its volumes too |
 | `berth secrets <project>` | names of a project's secrets. `set <project> <KEY>` asks for the value or reads it from stdin (`--value <v>` also works), `rm <project> <KEY>` |
 | `berth lan` | whether the local network reaches the dashboard and apps. `on` opens it (`--name <name>` for another name than berth.local), `off` closes it |
+| `berth tui` | watch and control apps in the terminal |
+| `berth completions install [shell]` | complete commands and names with Tab |
 | `berth images` | which apps have a newer image. `check` asks the registries now, `update <app>` or `update --all` installs, `auto <app> on` or `off` switches automatic updates |
 | `berth ports` | whether the internet reaches the ports that should be public, and what to forward in the router. `check` looks again |
 | `berth domains` | domains with their app, certificate and what they resolve to. `retry <domain>` does not wait for the next attempt after a failure |
@@ -340,6 +342,14 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth audit` | the audit log, filtered with `--action app`, `--actor <email>`, `--limit <n>` (admins) |
 
 `berth` talks to `http://127.0.0.1:7070`. Use `--url` or `BERTH_URL` for another address. `BERTH_TOKEN` replaces the saved token, and `BERTH_PASSWORD` answers the password prompt, which helps in scripts.
+
+### In the terminal
+
+`berth tui` shows all apps with their status and, for the chosen one, live logs, releases, the latest job and its addresses. Keys start, stop, restart, update and roll back; berth asks before an app goes away. `?` lists the keys.
+
+`berth completions install` sets up completion for your shell: Bash, Zsh, Fish or PowerShell. Tab then completes commands and options, and also your apps, projects, releases, secrets and domains, which berth asks from `berthd`. It adds one line to the startup file of the shell, or a file in Fish's completion folder. `berth completions <shell>` prints the script instead.
+
+In a terminal the output has colors and a spinner while berth waits. Pipes and files get plain text, and `NO_COLOR=1` turns colors off everywhere.
 
 ## Dashboard
 

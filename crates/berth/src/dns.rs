@@ -39,13 +39,11 @@ struct Host {
 
 fn show(d: &Dns) {
     if !d.connected {
-        println!(
-            "not connected; run `berth dns connect` with a token from vercel.com/account/tokens"
-        );
+        say!("not connected; run `berth dns connect` with a token from vercel.com/account/tokens");
         return;
     }
     let team = d.team.as_deref().unwrap_or("default team");
-    println!("  {:<10} vercel, {team}", "account");
+    say!("  {:<10} vercel, {team}", "account");
     let checked = match d.address_checked_at.map(|t| crate::account::now() - t) {
         Some(s) if s < 60 => "checked just now".to_owned(),
         Some(s) => format!("checked {} min ago", s / 60),
@@ -54,26 +52,26 @@ fn show(d: &Dns) {
     match (&d.address, &d.suggestion) {
         (a, _) if d.address_auto => {
             let a = a.as_deref().unwrap_or("none yet");
-            println!("  {:<10} auto, {a}, {checked}", "address");
+            say!("  {:<10} auto, {a}, {checked}", "address");
         }
-        (Some(a), _) => println!("  {:<10} {a}", "address"),
-        (None, Some(s)) => println!("  {:<10} not set; run `berth dns address {s}`", "address"),
-        (None, None) => println!(
+        (Some(a), _) => say!("  {:<10} {a}", "address"),
+        (None, Some(s)) => say!("  {:<10} not set; run `berth dns address {s}`", "address"),
+        (None, None) => say!(
             "  {:<10} not set; run `berth dns address <ip>` or `berth dns address auto`",
             "address"
         ),
     }
     if let Some(w) = &d.address_warning {
-        println!("  ! {w}");
+        say!("  ! {w}");
         if d.address.is_some() {
-            println!("    the records keep the last address");
+            say!("    the records keep the last address");
         }
     }
-    println!();
+    say!();
     if d.zones.is_empty() {
-        println!("this account has no domains");
+        say!("this account has no domains");
     } else {
-        println!("{:<32} RECORDS", "ZONE");
+        say!("{:<32} RECORDS", "ZONE");
     }
     for z in &d.zones {
         let how = match (z.auto, z.served) {
@@ -81,10 +79,10 @@ fn show(d: &Dns) {
             (false, true) => "manual",
             (false, false) => "manual, other nameservers",
         };
-        println!("{:<32} {how}", z.zone);
+        say!("{:<32} {how}", z.zone);
     }
     if let Some(e) = &d.error {
-        println!("  {e}");
+        say!("  {e}");
     }
 }
 
@@ -115,7 +113,7 @@ pub fn dns(client: &Client, args: &[String]) -> Out {
         }
         ["disconnect"] => {
             api(client, client.delete_empty("/api/dns/vercel"))?;
-            println!("  token deleted, the records at Vercel stay");
+            say!("  token deleted, the records at Vercel stay");
             return Ok(());
         }
         ["address", address] => {
@@ -153,6 +151,6 @@ fn replace(client: &Client, domain: &str) -> Out {
             &json!({ "conflict": conflict }),
         ),
     )?;
-    println!("  replacing it ({conflict}), see `berth domains`");
+    say!("  replacing it ({conflict}), see `berth domains`");
     Ok(())
 }

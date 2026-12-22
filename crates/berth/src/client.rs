@@ -6,10 +6,14 @@ use serde_json::Value;
 use ureq::Agent;
 use ureq::http::Response;
 
+use crate::style;
+
 pub struct Client {
     agent: Agent,
     pub base: String,
     pub token: Option<String>,
+    /// Draws no spinner.
+    quiet: bool,
 }
 
 pub enum CallError {
@@ -68,7 +72,37 @@ impl Client {
             agent,
             base: base.trim_end_matches('/').to_owned(),
             token,
+            quiet: false,
         }
+    }
+
+    /// For the completion and the terminal screen: gives up early and draws nothing.
+    pub fn hurried(&self, limit: Duration) -> Client {
+        let agent: Agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(limit.min(Duration::from_secs(3))))
+            .timeout_global(Some(limit))
+            .build()
+            .into();
+        Client {
+            agent,
+            base: self.base.clone(),
+            token: self.token.clone(),
+            quiet: true,
+        }
+    }
+
+    /// Shows a spinner when berthd needs a moment.
+    fn wait<T>(&self, path: &str, call: impl FnOnce() -> T) -> T {
+        let what = match path {
+            "/api/builds" => "sending the files",
+            "/api/images/check" => "asking the registries",
+            "/api/update/check" => "looking for a new version",
+            p if p.starts_with("/api/auth/") => "signing in",
+            _ => "waiting for berthd",
+        };
+        let _busy = (!self.quiet).then(|| style::busy(what, Duration::from_millis(300)));
+        call()
     }
 
     fn url(&self, path: &str) -> String {
@@ -100,7 +134,9 @@ impl Client {
     }
 
     pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, CallError> {
-        Self::finish(self.auth(self.agent.get(self.url(path))).call())
+        self.wait(path, || {
+            Self::finish(self.auth(self.agent.get(self.url(path))).call())
+        })
     }
 
     pub fn post<T: DeserializeOwned>(
@@ -109,9 +145,11 @@ impl Client {
         body: Option<&Value>,
     ) -> Result<T, CallError> {
         let req = self.auth(self.agent.post(self.url(path)));
-        Self::finish(match body {
-            Some(b) => req.send_json(b),
-            None => req.send_empty(),
+        self.wait(path, || {
+            Self::finish(match body {
+                Some(b) => req.send_json(b),
+                None => req.send_empty(),
+            })
         })
     }
 
@@ -130,7 +168,9 @@ impl Client {
     }
 
     pub fn put<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T, CallError> {
-        Self::finish(self.auth(self.agent.put(self.url(path))).send_json(body))
+        self.wait(path, || {
+            Self::finish(self.auth(self.agent.put(self.url(path))).send_json(body))
+        })
     }
 
     pub fn post_empty(&self, path: &str) -> Result<(), CallError> {
@@ -142,7 +182,9 @@ impl Client {
     }
 
     pub fn put_empty(&self, path: &str, body: &Value) -> Result<(), CallError> {
-        Self::finish_empty(self.auth(self.agent.put(self.url(path))).send_json(body))
+        self.wait(path, || {
+            Self::finish_empty(self.auth(self.agent.put(self.url(path))).send_json(body))
+        })
     }
 
     pub fn delete_empty(&self, path: &str) -> Result<(), CallError> {
@@ -159,14 +201,18 @@ impl Client {
         for (k, v) in query {
             req = req.query(*k, *v);
         }
-        Self::finish(
-            req.header("content-type", "application/x-tar")
-                .send(&tar[..]),
-        )
+        self.wait(path, || {
+            Self::finish(
+                req.header("content-type", "application/x-tar")
+                    .send(&tar[..]),
+            )
+        })
     }
 
     pub fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T, CallError> {
-        Self::finish(self.auth(self.agent.delete(self.url(path))).call())
+        self.wait(path, || {
+            Self::finish(self.auth(self.agent.delete(self.url(path))).call())
+        })
     }
 
     pub fn stream(&self, path: &str) -> Result<impl Read + use<>, CallError> {

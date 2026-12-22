@@ -33,23 +33,23 @@ pub fn update(client: &Client, args: &[String]) -> Out {
     };
     let u: Update = api(client, client.post("/api/update/check", None))?;
     let Some(new) = u.available else {
-        println!("  berth {} is the newest version", u.current);
+        say!("  berth {} is the newest version", u.current);
         return Ok(());
     };
-    println!("  berth {} is out, this is {}", new.version, u.current);
+    say!("  berth {} is out, this is {}", new.version, u.current);
     if !new.url.is_empty() {
-        println!("  {}", new.url);
+        say!("  {}", new.url);
     }
     if only_look {
         for line in new.notes.trim().lines() {
-            println!("  │ {line}");
+            say!("  │ {line}");
         }
         return Ok(());
     }
     if let Some(why) = u.blocked {
         return Err(Fail(why));
     }
-    println!();
+    say!();
     let started: Update = api(
         client,
         client.post("/api/update", Some(&json!({ "version": new.version }))),
@@ -60,15 +60,19 @@ pub fn update(client: &Client, args: &[String]) -> Out {
 fn follow(client: &Client, mut u: Update, version: &str) -> Out {
     let mut shown = String::new();
     let mut seen = Instant::now();
+    let mut _busy = None;
     loop {
         if u.current == version {
-            println!("  berth {version} runs");
+            drop(_busy);
+            say!("  berth {version} runs");
             return Ok(());
         }
         match (u.step, u.error) {
             (None, Some(e)) => return Err(Fail(format!("{e}; berth {} runs on", u.current))),
             (Some(step), _) if step != shown => {
-                println!("  {step}");
+                _busy = None;
+                say!("  {step}");
+                _busy = Some(crate::style::busy(&step, Duration::from_millis(300)));
                 shown = step;
             }
             _ => {}

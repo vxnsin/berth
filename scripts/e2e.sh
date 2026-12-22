@@ -157,6 +157,27 @@ say "missing image fails the deploy"
 if "$berth" deploy broken --image berth-e2e/does-not-exist:1; then fail "deploy of a missing image succeeded"; fi
 "$berth" rm broken
 
+say "completion knows the apps in every shell"
+export PATH="$PWD/$bin:$PATH"
+found=$("$berth" __complete --word=w logs)
+grep -q "^web" <<<"$found" || fail "completion does not know the app"
+found=$(bash -c 'eval "$(berth completions bash)"; COMP_LINE="berth logs w"; COMP_POINT=12; COMP_WORDS=(berth logs w); COMP_CWORD=2; _berth; echo "${COMPREPLY[*]}"')
+[ "$found" = web ] || fail "bash completed '$found'"
+if [ -n "${CI:-}" ]; then
+  sudo apt-get install -y -qq zsh fish >/dev/null
+  found=$(fish -c 'berth completions fish | source; complete -C "berth logs w"')
+  grep -q "^web" <<<"$found" || fail "fish completed '$found'"
+  found=$(zsh -f -c 'autoload -Uz compinit; compinit -u; eval "$(berth completions zsh)"; _describe() { print -l -- "${items[@]}"; }; words=(berth logs w); CURRENT=3; PREFIX=w; _berth')
+  grep -q "^web:" <<<"$found" || fail "zsh completed '$found'"
+fi
+
+say "the terminal screen starts, shows the app and gives the terminal back"
+screen=$( (sleep 4; printf q) | TERM=xterm-256color script -qec "stty rows 30 cols 110; $berth tui" /dev/null)
+grep -q "apps" <<<"$screen" || fail "berth tui drew nothing"
+grep -q "web" <<<"$screen" || fail "berth tui does not show the app"
+"$berth" ls | cat -v >"$BERTH_DATA/plain"
+if grep -q '\^\[' "$BERTH_DATA/plain"; then fail "colors in a pipe"; fi
+
 say "a deploy loses no request"
 "$berth" deploy roll --image traefik/whoami --port 80 -e WHOAMI_NAME=one
 while [ ! -e "$BERTH_DATA/rolled" ]; do code_of roll.localhost || true; echo; sleep 0.05; done >"$BERTH_DATA/codes" &
@@ -222,6 +243,8 @@ updates=$("$berth" audit --action app.update)
 grep -q berthd <<<"$updates" || fail "the automatic update is not in the audit log"
 "$berth" rm moving
 docker rm -f e2e-registry >/dev/null
+
+[ -z "$(docker images -q 'berth-release/moving')" ] || fail "images of a deleted app are kept"
 
 say "rm removes everything"
 "$berth" rm web

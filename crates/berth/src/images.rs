@@ -35,13 +35,13 @@ pub fn images(client: &Client, args: &[String]) -> Out {
                 .filter(|a| a.state == "available")
                 .collect();
             if new.is_empty() {
-                println!("  every app runs the newest image");
+                say!("  every app runs the newest image");
             }
             let mut failed = Vec::new();
             for a in new {
-                println!("\nupdate {}", a.app);
+                say!("\nupdate {}", a.app);
                 if let Err(Fail(e)) = update(client, &a.app) {
-                    eprintln!("berth: {e}");
+                    crate::style::error(&e);
                     failed.push(a.app.as_str());
                 }
             }
@@ -58,9 +58,9 @@ pub fn images(client: &Client, args: &[String]) -> Out {
                 client.put_empty(&path, &json!({ "on": on == "on" })),
             )?;
             if on == "on" {
-                println!("  berth updates {app} when its image changes");
+                say!("  berth updates {app} when its image changes");
             } else {
-                println!("  {app} keeps its image until you update it");
+                say!("  {app} keeps its image until you update it");
             }
         }
         _ => return Err(Fail(USAGE.into())),
@@ -78,10 +78,10 @@ fn update(client: &Client, app: &str) -> Out {
 
 fn show(list: &Images) {
     if list.apps.is_empty() {
-        println!("no app runs an image from a registry");
+        say!("no app runs an image from a registry");
         return;
     }
-    println!("{:<20} {:<30} {:<12} AUTO", "APP", "IMAGE", "UPDATE");
+    say!("{:<20} {:<30} {:<12} AUTO", "APP", "IMAGE", "UPDATE");
     for a in &list.apps {
         let state = match a.state.as_str() {
             "current" => "newest",
@@ -89,15 +89,15 @@ fn show(list: &Images) {
             s => s,
         };
         let auto = if a.auto { "on" } else { "off" };
-        println!("{:<20} {:<30} {state:<12} {auto}", a.app, a.image);
+        say!("{:<20} {:<30} {state:<12} {auto}", a.app, a.image);
         if let Some(d) = &a.detail {
-            println!("  {d}");
+            say!("  {d}");
         }
     }
     if list.apps.iter().any(|a| a.state == "available") {
-        println!("\n  berth images update <app> installs the new image");
+        say!("\n  berth images update <app> installs the new image");
     }
     if !list.on {
-        println!("\n  the regular check is off (BERTH_IMAGE_CHECK), so nothing updates by itself");
+        say!("\n  the regular check is off (BERTH_IMAGE_CHECK), so nothing updates by itself");
     }
 }

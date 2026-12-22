@@ -7,8 +7,12 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+#[macro_use]
+mod style;
+
 mod account;
 mod client;
+mod complete;
 mod config;
 mod context;
 mod dns;
@@ -16,6 +20,7 @@ mod images;
 mod import;
 mod ports;
 mod project;
+mod tui;
 mod update;
 
 use client::{CallError, Client};
@@ -47,6 +52,10 @@ struct AppView {
     name: String,
     image: String,
     status: String,
+    #[serde(default)]
+    desired: String,
+    #[serde(default)]
+    project: Option<String>,
     url: Option<String>,
     #[serde(default)]
     urls: Vec<String>,
@@ -79,6 +88,8 @@ struct Step {
 
 #[derive(Deserialize)]
 struct Job {
+    #[serde(default)]
+    id: u64,
     app: String,
     action: String,
     state: String,
@@ -116,17 +127,23 @@ fn main() -> ExitCode {
     let rest = args.get(1..).unwrap_or_default().to_vec();
     let result = match cmd.as_deref() {
         Some("-V" | "--version") => {
-            println!("berth {VERSION}");
+            say!("berth {VERSION}");
             Ok(())
         }
         Some("version") => {
-            println!("berth {VERSION} ({TARGET})");
+            say!("berth {VERSION} ({TARGET})");
             Ok(())
         }
         None | Some("-h" | "--help" | "help") => {
-            print!("{}", usage());
+            print!("{}", style::help(&usage()));
             Ok(())
         }
+        Some("__complete") => {
+            complete::answer(client, &rest);
+            Ok(())
+        }
+        Some("completions") => complete::completions(&rest),
+        Some("tui") => tui::tui(&client),
         Some("init") => init(&mut client, &rest),
         Some("login") => account::login(&mut client, &rest),
         Some("logout") => account::logout(&client),
@@ -156,15 +173,14 @@ fn main() -> ExitCode {
         Some("rm") => remove(&client, &rest),
         Some("logs") => logs(&client, &rest),
         Some(other) => {
-            eprintln!("berth: unknown command '{other}'\n");
-            eprint!("{}", usage());
+            style::error(&format!("unknown command '{other}', see `berth help`"));
             return ExitCode::from(2);
         }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Fail(msg)) => {
-            eprintln!("berth: {msg}");
+            style::error(&msg);
             ExitCode::FAILURE
         }
     }
@@ -180,6 +196,7 @@ fn usage() -> String {
            logout                       revoke that token\n  \
            whoami                       show who you are signed in as\n  \
            status                       show berthd and the container runtime\n  \
+           tui                          watch and control apps in the terminal\n  \
            deploy <name> --image <img>  create or update an app and run it\n               \
            [--port <n>] [--host-port <n>] [--domain <d>]... [-e KEY=VALUE]...\n  \
            ls                           list apps\n  \
@@ -206,6 +223,7 @@ fn usage() -> String {
            invite <role> [--days n]     print a one-time sign-up link (admins)\n  \
            audit [--action a] [--actor e]  who did what (admins)\n  \
            update [--check]             put the newest berth on this harbor (admins)\n  \
+           completions [install] <shell>  completion for bash, zsh, fish or powershell\n  \
            version                      print version and target\n\n\
          berth talks to {DEFAULT_URL} unless --url or BERTH_URL says otherwise.\n\
          BERTH_TOKEN and BERTH_PASSWORD replace the saved token and the password prompt.\n"
@@ -217,7 +235,7 @@ fn api<T>(client: &Client, r: Result<T, CallError>) -> Result<T, Fail> {
 }
 
 fn row(name: &str, detail: &str, state: &str) {
-    println!("  {name:<10} {detail:<34} {state}");
+    say!("  {name:<10} {detail:<34} {state}");
 }
 
 fn print_health(h: &Health, client: &Client) {
@@ -242,7 +260,7 @@ fn print_health(h: &Health, client: &Client) {
     } else {
         row(&h.runtime.driver, "not reachable", "failed");
         if let Some(e) = &h.runtime.error {
-            println!("\n  {e}");
+            say!("\n  {e}");
         }
     }
 }
@@ -326,10 +344,10 @@ fn init(client: &mut Client, args: &[String]) -> Out {
         Err(e) => return Err(Fail(e.message(&client.base))),
     };
     let h: Health = api(client, client.get("/api/health"))?;
-    println!();
+    say!();
     print_health(&h, client);
-    println!();
-    println!(
+    say!();
+    say!(
         "  {} {}",
         if started { "started  " } else { "running  " },
         client.base
@@ -414,17 +432,29 @@ fn follow_titled(client: &Client, id: u64, title: bool) -> Out {
     let mut started = None;
     let mut printed = 0;
     let mut printed_output = 0;
+    let mut busy: Option<(String, style::Busy)> = None;
     loop {
         let job: Job = api(client, client.get(&format!("/api/jobs/{id}")))?;
+        let now = match job.steps.iter().find(|s| s.state == "running") {
+            Some(s) => format!("{:<10} {}", s.name, s.detail),
+            None => format!("{} {}", job.action, job.app),
+        };
+        let news = job.output_lines > printed_output
+            || job.steps.get(printed).is_some_and(|s| s.state != "running");
+        let ended = !matches!(job.state.as_str(), "queued" | "running");
+        if news || ended || busy.as_ref().is_some_and(|b| b.0 != now) {
+            busy = None;
+        }
         if job.state != "queued" && started.is_none() {
             started = Some(Instant::now());
             if title {
-                println!("\n{} {}", job.action, job.app);
+                busy = None;
+                say!("\n{} {}", job.action, job.app);
             }
         }
         let fresh = job.output_lines.saturating_sub(printed_output);
         for line in &job.output[job.output.len().saturating_sub(fresh)..] {
-            println!("  │ {line}");
+            say!("  │ {line}");
         }
         printed_output = job.output_lines;
         while printed < job.steps.len() && job.steps[printed].state != "running" {
@@ -434,14 +464,19 @@ fn follow_titled(client: &Client, id: u64, title: bool) -> Out {
         }
         let started = started.unwrap_or_else(Instant::now);
         match job.state.as_str() {
-            "queued" | "running" => sleep(Duration::from_millis(250)),
+            "queued" | "running" => {
+                if busy.is_none() {
+                    busy = Some((now.clone(), style::busy(&now, Duration::from_millis(50))));
+                }
+                sleep(Duration::from_millis(250));
+            }
             "ok" => {
                 if job.steps.is_empty() && job.action == "delete" {
-                    println!("  deleted {}", job.app);
+                    say!("  deleted {}", job.app);
                 } else if job.steps.is_empty() {
-                    println!("  nothing to change");
+                    say!("  nothing to change");
                 } else {
-                    println!(
+                    say!(
                         "\n  {} done in {:.1}s",
                         job.action,
                         started.elapsed().as_secs_f32()
@@ -454,7 +489,7 @@ fn follow_titled(client: &Client, id: u64, title: bool) -> Out {
                 let mut lines = err.lines();
                 let first = lines.next().unwrap_or_default().to_owned();
                 for l in lines {
-                    println!("  | {l}");
+                    say!("  | {l}");
                 }
                 return Err(Fail(first));
             }
@@ -491,15 +526,17 @@ fn releases(client: &Client, args: &[String]) -> Out {
     let name = one_name(args, "releases")?;
     let list: Vec<Release> = api(client, client.get(&format!("/api/apps/{name}/releases")))?;
     if list.is_empty() {
-        println!("no deploy of {name} has succeeded yet");
+        say!("no deploy of {name} has succeeded yet");
         return Ok(());
     }
-    println!(
+    say!(
         "{:<9} {:<34} {:<16} CHANGES",
-        "RELEASE", "IMAGE", "WENT LIVE"
+        "RELEASE",
+        "IMAGE",
+        "WENT LIVE"
     );
     for r in list {
-        println!(
+        say!(
             "{:<9} {:<34} {:<16} {}",
             format!("{}{}", r.n, if r.live { " live" } else { "" }),
             r.image.chars().take(33).collect::<String>(),
@@ -529,7 +566,7 @@ fn rollback(client: &Client, args: &[String]) -> Out {
             Some(&json!({ "to": to })),
         ),
     )?;
-    println!("  {name} goes back to release {}", s.release);
+    say!("  {name} goes back to release {}", s.release);
     follow(client, s.job)
 }
 
@@ -542,16 +579,16 @@ fn remove(client: &Client, args: &[String]) -> Out {
 fn list(client: &Client) -> Out {
     let apps: Vec<AppView> = api(client, client.get("/api/apps"))?;
     if apps.is_empty() {
-        println!("no apps yet, deploy one with `berth deploy <name> --image <image>`");
+        say!("no apps yet, deploy one with `berth deploy <name> --image <image>`");
         return Ok(());
     }
-    println!("{:<20} {:<11} {:<30} URL", "NAME", "STATUS", "IMAGE");
+    say!("{:<20} {:<11} {:<30} URL", "NAME", "STATUS", "IMAGE");
     for a in apps {
         let image = match a.image.strip_prefix("sha256:") {
             Some(id) => format!("built {}", id.chars().take(12).collect::<String>()),
             None => a.image.clone(),
         };
-        println!(
+        say!(
             "{:<20} {:<11} {:<30} {}",
             a.name,
             a.status,
@@ -596,26 +633,26 @@ fn lan(client: &Client, args: &[String]) -> Out {
     };
     let apps: Vec<AppView> = api(client, client.get("/api/apps"))?;
     if !l.on {
-        println!("  closed to the local network; open it with `berth lan on`");
+        say!("  closed to the local network; open it with `berth lan on`");
         return Ok(());
     }
     if let Some(url) = &l.url {
-        println!("  dashboard  {url}");
-        println!("  address    {}", l.addresses.join(", "));
+        say!("  dashboard  {url}");
+        say!("  address    {}", l.addresses.join(", "));
         let host = url.split_once("://").map_or("", |(_, h)| h);
         let mut none = true;
         for a in apps.iter().filter(|a| a.expose == "lan") {
             for u in a.urls.iter().filter(|u| u.ends_with(host)) {
-                println!("  {:<10} {u}", if none { "apps" } else { "" });
+                say!("  {:<10} {u}", if none { "apps" } else { "" });
                 none = false;
             }
         }
         if none {
-            println!("  apps       none; a service joins with expose: lan in berth.yml");
+            say!("  apps       none; a service joins with expose: lan in berth.yml");
         }
     }
     if l.renamed {
-        println!(
+        say!(
             "\n  another machine here is already {0}.local; choose a name with `berth lan on --name <name>`",
             l.name
         );
@@ -652,19 +689,17 @@ fn domains(client: &Client, args: &[String]) -> Out {
                 client,
                 client.post_empty(&format!("/api/domains/{domain}/retry")),
             )?;
-            println!("  trying {domain} again, see `berth domains`");
+            say!("  trying {domain} again, see `berth domains`");
             return Ok(());
         }
         _ => return Err(Fail("usage: berth domains [retry <domain>]".into())),
     }
     let list: Vec<Domain> = api(client, client.get("/api/domains"))?;
     if list.is_empty() {
-        println!(
-            "no domains yet, add them to a service in berth.yml: domains: [notes.example.com]"
-        );
+        say!("no domains yet, add them to a service in berth.yml: domains: [notes.example.com]");
         return Ok(());
     }
-    println!("{:<32} {:<20} {:<16} RESOLVES TO", "DOMAIN", "APP", "HTTPS");
+    say!("{:<32} {:<20} {:<16} RESOLVES TO", "DOMAIN", "APP", "HTTPS");
     for d in list {
         let https = match d.expires_at {
             Some(t) => format!("{}, {}d left", d.https, (t - account::now()) / 86400),
@@ -679,22 +714,22 @@ fn domains(client: &Client, args: &[String]) -> Out {
         } else {
             d.addresses.join(", ")
         };
-        println!("{:<32} {:<20} {:<16} {addresses}", d.domain, app, https);
+        say!("{:<32} {:<20} {:<16} {addresses}", d.domain, app, https);
         if let Some(e) = d.error {
-            println!("  {e}");
+            say!("  {e}");
         }
         let Some(DnsState { state, detail }) = d.dns else {
             continue;
         };
         let detail = detail.unwrap_or_default();
         match state.as_str() {
-            "ok" => println!("  vercel: {detail}"),
-            "pending" => println!("  vercel: setting the record"),
-            "conflict" => println!(
+            "ok" => say!("  vercel: {detail}"),
+            "pending" => say!("  vercel: setting the record"),
+            "conflict" => say!(
                 "  vercel: {detail}\n  `berth dns replace {}` points it at berth",
                 d.domain
             ),
-            "failed" => println!("  vercel: {detail}"),
+            "failed" => say!("  vercel: {detail}"),
             _ => {}
         }
     }

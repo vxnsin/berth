@@ -175,10 +175,10 @@ pub fn ensure(client: &mut Client, args: &[String]) -> Out {
     }
     if !st.setup_required {
         row("account", "not signed in", "-");
-        println!("\n  sign in with `berth login`");
+        say!("\n  sign in with `berth login`");
         return Ok(());
     }
-    println!("\n  create the owner account for this harbor");
+    say!("\n  create the owner account for this harbor");
     let email = match flag(args, "--email")? {
         Some(e) => e,
         None => ask("email")?,
@@ -191,7 +191,7 @@ pub fn ensure(client: &mut Client, args: &[String]) -> Out {
             Some(&json!({ "email": email, "password": pw, "token_name": host_name() })),
         ),
     )?;
-    println!();
+    say!();
     row("account", &issued.user.email, "owner");
     remember(client, &issued.user, issued.token)
 }
@@ -239,7 +239,7 @@ pub fn logout(client: &Client) -> Out {
     if cfg.servers.remove(&client.base).is_some() {
         cfg.save().map_err(Fail)?;
     }
-    println!("  signed out of {}", client.base);
+    say!("  signed out of {}", client.base);
     Ok(())
 }
 
@@ -294,8 +294,8 @@ fn create_token(client: &Client, rest: &[String]) -> Out {
         body["expires_days"] = json!(d);
     }
     let made: Value = api(client, client.post("/api/tokens", Some(&body)))?;
-    println!("  {}", made["token"].as_str().unwrap_or_default());
-    println!("\n  copy it now, berth shows it only once");
+    say!("  {}", made["token"].as_str().unwrap_or_default());
+    say!("\n  copy it now, berth shows it only once");
     Ok(())
 }
 
@@ -309,9 +309,13 @@ pub fn tokens(client: &Client, args: &[String]) -> Out {
                 "/api/tokens"
             };
             let list: Vec<Token> = api(client, client.get(path))?;
-            println!(
+            say!(
                 "{:<5} {:<24} {:<26} {:<10} {:<12} USED",
-                "ID", "NAME", "SCOPES", "EXPIRES", "OWNER"
+                "ID",
+                "NAME",
+                "SCOPES",
+                "EXPIRES",
+                "OWNER"
             );
             for t in list {
                 let expires = t
@@ -319,7 +323,7 @@ pub fn tokens(client: &Client, args: &[String]) -> Out {
                     .map(|e| format!("in {}", span(e - now())))
                     .unwrap_or_else(|| "never".into());
                 let owner = t.user.split('@').next().unwrap_or("").to_owned();
-                println!(
+                say!(
                     "{:<5} {:<24} {:<26} {:<10} {:<12} {}",
                     t.id,
                     t.name,
@@ -337,7 +341,7 @@ pub fn tokens(client: &Client, args: &[String]) -> Out {
                 .get(1)
                 .ok_or_else(|| Fail("usage: berth tokens rm <id>".into()))?;
             let _: Value = api(client, client.delete(&format!("/api/tokens/{id}")))?;
-            println!("  revoked token {id}");
+            say!("  revoked token {id}");
             Ok(())
         }
         Some(other) => Err(Fail(format!(
@@ -358,12 +362,15 @@ pub fn users(client: &Client, args: &[String]) -> Out {
     match args.first().map(String::as_str) {
         None | Some("ls") => {
             let list: Vec<User> = api(client, client.get("/api/users"))?;
-            println!(
+            say!(
                 "{:<5} {:<32} {:<20} {:<10} 2FA",
-                "ID", "EMAIL", "NAME", "ROLE"
+                "ID",
+                "EMAIL",
+                "NAME",
+                "ROLE"
             );
             for u in list {
-                println!(
+                say!(
                     "{:<5} {:<32} {:<20} {:<10} {}",
                     u.id,
                     u.email,
@@ -385,7 +392,7 @@ pub fn users(client: &Client, args: &[String]) -> Out {
                 client,
                 client.patch(&format!("/api/users/{}", u.id), &json!({ "role": role })),
             )?;
-            println!("  {} is now {}", updated.email, updated.role);
+            say!("  {} is now {}", updated.email, updated.role);
             Ok(())
         }
         Some("rm") => {
@@ -394,7 +401,7 @@ pub fn users(client: &Client, args: &[String]) -> Out {
                 .ok_or_else(|| Fail("usage: berth users rm <email>".into()))?;
             let u = find_user(client, who)?;
             let _: Value = api(client, client.delete(&format!("/api/users/{}", u.id)))?;
-            println!("  removed {}", u.email);
+            say!("  removed {}", u.email);
             Ok(())
         }
         Some(other) => Err(Fail(format!(
@@ -422,12 +429,12 @@ pub fn invite(client: &Client, args: &[String]) -> Out {
     }
     let made: Value = api(client, client.post("/api/invites", Some(&body)))?;
     let expires = made["expires_at"].as_i64().unwrap_or(0);
-    println!(
+    say!(
         "  {}{}",
         client.base,
         made["path"].as_str().unwrap_or_default()
     );
-    println!(
+    say!(
         "\n  works once, for a {role}, for the next {}",
         span(expires - now())
     );
@@ -454,7 +461,7 @@ pub fn audit(client: &Client, args: &[String]) -> Out {
     }
     let list: Vec<AuditEntry> = api(client, client.get(&format!("/api/audit?{}", q.join("&"))))?;
     if list.is_empty() {
-        println!("nothing logged yet");
+        say!("nothing logged yet");
     }
     for e in list.iter().rev() {
         let detail = if e.detail.is_empty() {
@@ -462,7 +469,7 @@ pub fn audit(client: &Client, args: &[String]) -> Out {
         } else {
             format!(" · {}", e.detail)
         };
-        println!(
+        say!(
             "{:<9} {:<26} {:<20} {:<18} {}{detail}",
             ago(e.at),
             e.actor,
