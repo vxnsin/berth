@@ -74,7 +74,9 @@ services:
 
 `domains` adds names of your own. Point their DNS records at the machine and let the proxy listen on a public address (`berthd --edge 0.0.0.0:80`). A domain belongs to one service on the whole harbor. Changing `domains` does not restart the container.
 
-The proxy passes the original `Host` header on and sets `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`. It speaks plain HTTP.
+The proxy passes the original `Host` header on and sets `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`.
+
+With `berthd --acme-email you@example.com` every domain gets its own certificate from Let's Encrypt, and HTTP requests to it are sent to HTTPS. Let's Encrypt checks a domain by calling it on port 80, so its DNS record has to point at this machine and port 80 has to be reachable from the internet. `berth domains` shows what each name resolves to, when its certificate ends and what went wrong if there is none.
 
 ## Volumes
 

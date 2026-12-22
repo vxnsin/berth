@@ -35,6 +35,7 @@ fn app_from(peer: [u8; 4]) -> Router {
         engine,
         started: Instant::now(),
         data_dir: "data".into(),
+        certs: crate::certs::tests::open(&store, &crate::vault::Vault::ephemeral()),
         store,
         throttle: Default::default(),
     });

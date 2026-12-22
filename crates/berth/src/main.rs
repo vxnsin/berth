@@ -130,6 +130,7 @@ fn main() -> ExitCode {
         Some("up") => project::up(&client, &rest),
         Some("down") => project::down(&client, &rest),
         Some("secrets") => project::secrets(&client, &rest),
+        Some("domains") => domains(&client, &rest),
         Some("deploy") => deploy(&client, &rest),
         Some("ls" | "apps") => list(&client),
         Some(a @ ("start" | "stop" | "restart")) => action(&client, a, &rest),
@@ -172,6 +173,7 @@ fn usage() -> String {
            export <name> [-o file]      print the berth.yml of a project or app\n  \
            down <project> [--volumes]   remove a project's apps, and its volumes if asked\n  \
            secrets <project>            list secret names; set <project> <KEY>, rm <project> <KEY>\n  \
+           domains [retry <domain>]     domains with DNS and certificate, or try one again now\n  \
            tokens [ls|create|rm]        API tokens: create <name> --scope deploy --expires 30d\n  \
            users [ls|role|rm]           accounts on this harbor (admins)\n  \
            invite <role> [--days n]     print a one-time sign-up link (admins)\n  \
@@ -455,6 +457,55 @@ fn list(client: &Client) -> Out {
             image,
             a.addresses().first().copied().unwrap_or_default()
         );
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Domain {
+    domain: String,
+    app: String,
+    addresses: Vec<String>,
+    https: String,
+    expires_at: Option<i64>,
+    error: Option<String>,
+}
+
+fn domains(client: &Client, args: &[String]) -> Out {
+    match args {
+        [] => {}
+        [cmd, domain] if cmd == "retry" => {
+            api(
+                client,
+                client.post_empty(&format!("/api/domains/{domain}/retry")),
+            )?;
+            println!("  trying {domain} again, see `berth domains`");
+            return Ok(());
+        }
+        _ => return Err(Fail("usage: berth domains [retry <domain>]".into())),
+    }
+    let list: Vec<Domain> = api(client, client.get("/api/domains"))?;
+    if list.is_empty() {
+        println!(
+            "no domains yet, add them to a service in berth.yml: domains: [notes.example.com]"
+        );
+        return Ok(());
+    }
+    println!("{:<32} {:<20} {:<16} RESOLVES TO", "DOMAIN", "APP", "HTTPS");
+    for d in list {
+        let https = match d.expires_at {
+            Some(t) => format!("{}, {}d left", d.https, (t - account::now()) / 86400),
+            None => d.https,
+        };
+        let addresses = if d.addresses.is_empty() {
+            "nothing".to_owned()
+        } else {
+            d.addresses.join(", ")
+        };
+        println!("{:<32} {:<20} {:<16} {addresses}", d.domain, d.app, https);
+        if let Some(e) = d.error {
+            println!("  {e}");
+        }
     }
     Ok(())
 }

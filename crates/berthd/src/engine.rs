@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use berth_runtime::{
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 
+use crate::certs::Certs;
 use crate::edge::Routes;
 use crate::store::{App, Desired, Extra, Project, Store, now};
 use crate::vault::Vault;
@@ -160,6 +161,7 @@ pub struct Engine<R: Runtime> {
     settle: Duration,
     /// Port of the proxy, 0 while it is off.
     edge_port: AtomicU16,
+    certs: OnceLock<Arc<Certs>>,
     /// Built on demand and dropped whenever apps change.
     routes: Mutex<Option<Arc<Routes>>>,
 }
@@ -338,12 +340,22 @@ impl<R: Runtime> Engine<R> {
             events,
             settle: Duration::from_secs(2),
             edge_port: AtomicU16::new(0),
+            certs: OnceLock::new(),
             routes: Mutex::new(None),
         }
     }
 
     pub fn set_edge_port(&self, port: u16) {
         self.edge_port.store(port, Ordering::Relaxed);
+    }
+
+    pub fn set_certs(&self, certs: Arc<Certs>) {
+        let _ = self.certs.set(certs);
+    }
+
+    /// Tells dashboards to load the apps again.
+    pub fn changed(&self) {
+        self.emit(Event::Apps);
     }
 
     pub fn edge_port(&self) -> Option<u16> {
@@ -375,7 +387,10 @@ impl<R: Runtime> Engine<R> {
         self.routes()
             .hosts(app)
             .iter()
-            .map(|h| crate::edge::url(h, port))
+            .map(|h| match self.certs.get().and_then(|c| c.https_port(h)) {
+                Some(https) => crate::edge::https_url(h, https),
+                None => crate::edge::url(h, port),
+            })
             .collect()
     }
 

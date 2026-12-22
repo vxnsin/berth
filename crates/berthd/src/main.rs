@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use axum::serve::ListenerExt;
 use berth_runtime::Docker;
+use instant_acme::LetsEncrypt;
 use rust_embed::{EmbeddedFile, RustEmbed};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -16,6 +18,7 @@ mod api;
 #[cfg(test)]
 mod api_tests;
 mod auth;
+mod certs;
 mod crypto;
 mod edge;
 mod engine;
@@ -39,6 +42,13 @@ struct Options {
     listen: SocketAddr,
     data_dir: PathBuf,
     edge: EdgeOption,
+    tls: Option<TlsOptions>,
+}
+
+#[derive(Debug, PartialEq)]
+struct TlsOptions {
+    listen: SocketAddr,
+    acme: certs::AcmeOptions,
 }
 
 #[derive(Debug, PartialEq)]
@@ -49,14 +59,14 @@ enum EdgeOption {
 }
 
 enum Command {
-    Run(Options),
+    Run(Box<Options>),
     Exit(ExitCode),
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let opts = match parse_args(std::env::args().skip(1).collect()) {
-        Command::Run(o) => o,
+        Command::Run(o) => *o,
         Command::Exit(code) => return code,
     };
 
@@ -79,7 +89,16 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let acme = opts.tls.as_ref().map(|t| t.acme.clone());
+    let certs = match certs::Certs::open(store.clone(), vault.clone(), acme) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("berthd: cannot read certificates: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let engine = Arc::new(engine::Engine::new(Docker::connect(), store.clone(), vault));
+    engine.set_certs(certs.clone());
 
     let bg = engine.clone();
     tokio::spawn(async move {
@@ -115,11 +134,14 @@ async fn main() -> ExitCode {
         started: Instant::now(),
         data_dir: opts.data_dir.clone(),
         store,
+        certs: certs.clone(),
         throttle: auth::Throttle::default(),
     });
     let app = api::router(ctx).fallback(dashboard);
-    let routes = engine.clone();
-    let proxy = edge::router(move || routes.routes(), app.clone());
+    let proxy = |secure| {
+        let engine = engine.clone();
+        edge::router(move || engine.routes(), app.clone(), certs.clone(), secure)
+    };
 
     let listener = match TcpListener::bind(opts.listen).await {
         Ok(l) => l,
@@ -131,6 +153,7 @@ async fn main() -> ExitCode {
     println!("berthd {VERSION} listening on http://{}", opts.listen);
     match open_edge(&opts.edge).await {
         Ok(listeners) => {
+            let http = proxy(false);
             for (i, l) in listeners.into_iter().enumerate() {
                 if let (0, Ok(addr)) = (i, l.local_addr()) {
                     engine.set_edge_port(addr.port());
@@ -139,7 +162,7 @@ async fn main() -> ExitCode {
                         edge::url(edge::DASHBOARD_HOST, addr.port())
                     );
                 }
-                let service = proxy
+                let service = http
                     .clone()
                     .into_make_service_with_connect_info::<SocketAddr>();
                 tokio::spawn(async move {
@@ -151,10 +174,34 @@ async fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("berthd: {e}");
-            if opts.edge != EdgeOption::Default {
+            if opts.edge != EdgeOption::Default || opts.tls.is_some() {
                 return ExitCode::FAILURE;
             }
         }
+    }
+    if let Some(tls) = &opts.tls {
+        let listener = match TcpListener::bind(tls.listen).await {
+            Ok(l) => certs::TlsListener::new(l, certs.clone()),
+            Err(e) => Err(e.to_string()),
+        };
+        let listener = match listener {
+            Ok(l) => l.tap_io(|_| {}),
+            Err(e) => {
+                eprintln!("berthd: cannot serve HTTPS on {}: {e}", tls.listen);
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "berthd HTTPS on {}, certificates from {}",
+            tls.listen, tls.acme.directory
+        );
+        let service = proxy(true).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, service).await {
+                eprintln!("berthd: HTTPS stopped: {e}");
+            }
+        });
+        tokio::spawn(certs.clone().run(engine.clone()));
     }
     println!("berthd data in {}", opts.data_dir.display());
     if Dashboard::get("index.html").is_none() {
@@ -253,6 +300,11 @@ fn usage() -> String {
          --listen <addr>   address to bind, default {DEFAULT_LISTEN} (env BERTH_LISTEN)\n  \
          --edge <addr>     address of the proxy that serves apps by name (env BERTH_EDGE);\n                    \
          default {}, or {} when that is taken\n  \
+         --acme-email <e>  serve domains over HTTPS with certificates from Let's Encrypt and accept\n                    \
+         its terms of service (env BERTH_ACME_EMAIL)\n  \
+         --edge-tls <addr>  address for HTTPS, default port 443 next to --edge (env BERTH_EDGE_TLS)\n  \
+         --acme-directory <url>  another ACME CA (env BERTH_ACME_DIRECTORY)\n  \
+         --acme-ca-root <pem>    root certificate of a private CA (env BERTH_ACME_CA_ROOT)\n  \
          --data <dir>      where berthd keeps its database (env BERTH_DATA)\n",
         DEFAULT_EDGE[0], DEFAULT_EDGE[1]
     )
@@ -262,6 +314,10 @@ fn parse_args(args: Vec<String>) -> Command {
     let mut listen = std::env::var("BERTH_LISTEN").unwrap_or_else(|_| DEFAULT_LISTEN.into());
     let mut data_dir = std::env::var_os("BERTH_DATA").map(PathBuf::from);
     let mut edge = std::env::var("BERTH_EDGE").unwrap_or_default();
+    let mut edge_tls = std::env::var("BERTH_EDGE_TLS").unwrap_or_default();
+    let mut email = std::env::var("BERTH_ACME_EMAIL").unwrap_or_default();
+    let mut directory = std::env::var("BERTH_ACME_DIRECTORY").unwrap_or_default();
+    let mut ca_root = std::env::var("BERTH_ACME_CA_ROOT").unwrap_or_default();
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -273,7 +329,8 @@ fn parse_args(args: Vec<String>) -> Command {
                 print!("{}", usage());
                 return Command::Exit(ExitCode::SUCCESS);
             }
-            "--listen" | "--data" | "--edge" => {
+            "--listen" | "--data" | "--edge" | "--edge-tls" | "--acme-email"
+            | "--acme-directory" | "--acme-ca-root" => {
                 let Some(v) = it.next() else {
                     eprintln!("berthd: {arg} needs a value");
                     return Command::Exit(ExitCode::from(2));
@@ -281,6 +338,10 @@ fn parse_args(args: Vec<String>) -> Command {
                 match arg.as_str() {
                     "--listen" => listen = v,
                     "--edge" => edge = v,
+                    "--edge-tls" => edge_tls = v,
+                    "--acme-email" => email = v,
+                    "--acme-directory" => directory = v,
+                    "--acme-ca-root" => ca_root = v,
                     _ => data_dir = Some(PathBuf::from(v)),
                 }
             }
@@ -311,11 +372,64 @@ fn parse_args(args: Vec<String>) -> Command {
             }
         },
     };
-    Command::Run(Options {
+    let tls = match tls_options(&edge, &edge_tls, email, directory, ca_root) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("berthd: {e}");
+            return Command::Exit(ExitCode::from(2));
+        }
+    };
+    Command::Run(Box::new(Options {
         listen,
         edge,
+        tls,
         data_dir: data_dir.unwrap_or_else(default_data_dir),
-    })
+    }))
+}
+
+fn tls_options(
+    edge: &EdgeOption,
+    listen: &str,
+    email: String,
+    directory: String,
+    ca_root: String,
+) -> Result<Option<TlsOptions>, String> {
+    if email.is_empty() {
+        return if listen.is_empty() {
+            Ok(None)
+        } else {
+            Err("--edge-tls needs --acme-email to get certificates".into())
+        };
+    }
+    if !email.contains('@') {
+        return Err(format!("'{email}' is not an email address"));
+    }
+    let ip = match edge {
+        EdgeOption::Off => {
+            return Err("--acme-email needs the proxy, which --edge off disables".into());
+        }
+        EdgeOption::At(a) => a.ip(),
+        EdgeOption::Default => Ipv4Addr::LOCALHOST.into(),
+    };
+    let listen = if listen.is_empty() {
+        SocketAddr::new(ip, 443)
+    } else {
+        listen
+            .parse()
+            .map_err(|_| "--edge-tls takes an address like 0.0.0.0:443".to_owned())?
+    };
+    Ok(Some(TlsOptions {
+        listen,
+        acme: certs::AcmeOptions {
+            email,
+            directory: if directory.is_empty() {
+                LetsEncrypt::Production.url().to_owned()
+            } else {
+                directory
+            },
+            ca_root: Some(ca_root).filter(|p| !p.is_empty()).map(PathBuf::from),
+        },
+    }))
 }
 
 async fn dashboard(uri: Uri) -> Response {
@@ -360,7 +474,7 @@ mod tests {
 
     fn run(args: &[&str]) -> Option<Options> {
         match parse_args(args.iter().map(|s| s.to_string()).collect()) {
-            Command::Run(o) => Some(o),
+            Command::Run(o) => Some(*o),
             Command::Exit(_) => None,
         }
     }
@@ -383,6 +497,20 @@ mod tests {
             Some(EdgeOption::At("0.0.0.0:80".parse().unwrap()))
         );
         assert!(run(&["--edge", "80"]).is_none());
+    }
+
+    #[test]
+    fn https_flags() {
+        let tls = |args: &[&str]| run(args).map(|o| o.tls);
+        assert_eq!(tls(&["--edge", "0.0.0.0:80"]), Some(None));
+        let t = tls(&["--edge", "0.0.0.0:80", "--acme-email", "a@b.c"])
+            .flatten()
+            .unwrap();
+        assert_eq!(t.listen, "0.0.0.0:443".parse().unwrap());
+        assert!(t.acme.directory.contains("letsencrypt.org"));
+        assert!(tls(&["--edge-tls", "0.0.0.0:443"]).is_none());
+        assert!(tls(&["--acme-email", "nobody"]).is_none());
+        assert!(tls(&["--edge", "off", "--acme-email", "a@b.c"]).is_none());
     }
 
     #[test]

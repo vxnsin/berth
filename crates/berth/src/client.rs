@@ -133,6 +133,10 @@ impl Client {
         Self::finish(self.auth(self.agent.put(self.url(path))).send_json(body))
     }
 
+    pub fn post_empty(&self, path: &str) -> Result<(), CallError> {
+        Self::finish_empty(self.auth(self.agent.post(self.url(path))).send_empty())
+    }
+
     pub fn put_empty(&self, path: &str, body: &Value) -> Result<(), CallError> {
         Self::finish_empty(self.auth(self.agent.put(self.url(path))).send_json(body))
     }

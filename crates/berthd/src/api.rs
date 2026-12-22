@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::auth::{MaybePrincipal, Perm, Principal, Throttle};
+use crate::certs::Certs;
 use crate::engine::{AppInput, Engine, EngineError, Event};
 use crate::store::{Desired, Store};
 
@@ -24,6 +25,7 @@ pub struct Ctx {
     pub started: Instant,
     pub data_dir: PathBuf,
     pub store: Store,
+    pub certs: Arc<Certs>,
     pub throttle: Throttle,
 }
 
@@ -68,6 +70,8 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/apps/{name}/logs", get(logs))
         .route("/api/apps/{name}/export", get(export_app))
         .route("/api/apps/{name}/{action}", post(action))
+        .route("/api/domains", get(domains))
+        .route("/api/domains/{domain}/retry", post(retry_domain))
         .route("/api/jobs", get(list_jobs))
         .route("/api/jobs/{id}", get(get_job))
         .route("/api/events", get(events))
@@ -134,6 +138,29 @@ async fn health(State(ctx): S, MaybePrincipal(p): MaybePrincipal) -> Json<Health
             .map(|port| crate::edge::url(crate::edge::DASHBOARD_HOST, port)),
         runtime,
     })
+}
+
+async fn domains(State(ctx): S, p: Principal) -> Result<Response, Failure> {
+    p.require(Perm::Read)?;
+    let routes = ctx.engine.routes();
+    Ok(Json(ctx.certs.domains(&routes).await?).into_response())
+}
+
+async fn retry_domain(
+    State(ctx): S,
+    p: Principal,
+    Path(domain): Path<String>,
+) -> Result<Response, Failure> {
+    p.require(Perm::Deploy)?;
+    if !ctx.engine.routes().domains().any(|(d, _)| d == domain) {
+        return Err(Failure(
+            StatusCode::NOT_FOUND,
+            format!("no service uses the domain '{domain}'"),
+        ));
+    }
+    ctx.certs.retry(&domain)?;
+    p.audit(&ctx.store, "domain.retry", &domain, "");
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn list_apps(State(ctx): S, p: Principal) -> Result<Response, Failure> {

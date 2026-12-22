@@ -10,18 +10,20 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode, Uri, Version};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tower::ServiceExt;
 
+use crate::certs::Certs;
 use crate::store::{App, Desired};
 
 pub const DASHBOARD_HOST: &str = "berth.localhost";
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+const ACME_PATH: &str = "/.well-known/acme-challenge/";
 const HOP_BY_HOP: [HeaderName; 7] = [
     header::CONNECTION,
     header::PROXY_AUTHENTICATE,
@@ -35,6 +37,7 @@ const HOP_BY_HOP: [HeaderName; 7] = [
 #[derive(Debug, Clone, PartialEq)]
 pub struct Route {
     pub app: String,
+    pub project: Option<String>,
     pub port: u16,
     pub running: bool,
     /// `.localhost` names answer only to this machine, whatever the proxy listens on.
@@ -103,6 +106,7 @@ impl Routes {
             host,
             Route {
                 app: app.name.clone(),
+                project: app.project.clone(),
                 port,
                 running: app.desired == Desired::Running,
                 local,
@@ -112,6 +116,14 @@ impl Routes {
 
     pub fn find(&self, host: &str, from_here: bool) -> Option<&Route> {
         self.by_host.get(host).filter(|r| from_here || !r.local)
+    }
+
+    /// The names from `domains` in berth.yml, in no particular order.
+    pub fn domains(&self) -> impl Iterator<Item = (&str, &Route)> {
+        self.by_host
+            .iter()
+            .filter(|(_, r)| !r.local)
+            .map(|(h, r)| (h.as_str(), r))
     }
 
     pub fn hosts(&self, app: &str) -> &[String] {
@@ -127,7 +139,18 @@ pub fn url(host: &str, port: u16) -> String {
     }
 }
 
+pub fn https_url(host: &str, port: u16) -> String {
+    if port == 443 {
+        format!("https://{host}")
+    } else {
+        format!("https://{host}:{port}")
+    }
+}
+
 struct Edge {
+    certs: Arc<Certs>,
+    /// Requests come in over TLS.
+    secure: bool,
     routes: Box<dyn Fn() -> Arc<Routes> + Send + Sync>,
     dashboard: Router,
     client: Client<HttpConnector, Body>,
@@ -136,6 +159,8 @@ struct Edge {
 pub fn router(
     routes: impl Fn() -> Arc<Routes> + Send + Sync + 'static,
     dashboard: Router,
+    certs: Arc<Certs>,
+    secure: bool,
 ) -> Router {
     let mut connector = HttpConnector::new();
     connector.set_connect_timeout(Some(Duration::from_secs(5)));
@@ -145,6 +170,8 @@ pub fn router(
         .pool_max_idle_per_host(0)
         .build(connector);
     Router::new().fallback(handle).with_state(Arc::new(Edge {
+        certs,
+        secure,
         routes: Box::new(routes),
         dashboard,
         client,
@@ -170,7 +197,16 @@ async fn handle(
     req: Request,
 ) -> Response {
     let peer = peer.ip().to_canonical();
-    let from_here = peer.is_loopback() && !came_through_proxy(req.headers());
+    let proxied = came_through_proxy(req.headers());
+    let from_here = peer.is_loopback() && !proxied;
+    if let Some(answer) = req
+        .uri()
+        .path()
+        .strip_prefix(ACME_PATH)
+        .and_then(|token| edge.certs.challenge(token))
+    {
+        return answer.into_response();
+    }
     let Some(host) = host_of(&req) else {
         return page(StatusCode::BAD_REQUEST, "This request names no host.");
     };
@@ -186,13 +222,21 @@ async fn handle(
     let Some(route) = routes.find(&host, from_here) else {
         return page(StatusCode::NOT_FOUND, "No app answers to this name.");
     };
+    if !edge.secure
+        && !route.local
+        && !proxied
+        && let Some(port) = edge.certs.https_port(&host)
+    {
+        let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+        return Redirect::permanent(&format!("{}{path}", https_url(&host, port))).into_response();
+    }
     if !route.running {
         return page(
             StatusCode::SERVICE_UNAVAILABLE,
             &format!("{} is stopped.", route.app),
         );
     }
-    match forward(&edge.client, req, route.port, peer, &host).await {
+    match forward(&edge, req, route.port, peer, &host).await {
         Ok(res) => res,
         Err(e) => {
             eprintln!("berthd: proxy to {}: {e}", route.app);
@@ -251,7 +295,7 @@ fn set_upgrade(headers: &mut HeaderMap, protocol: HeaderValue) {
 }
 
 /// Forwarded headers from another machine could be made up; only a proxy on this one may set them.
-fn set_forwarded(headers: &mut HeaderMap, peer: IpAddr, host: &str) {
+fn set_forwarded(headers: &mut HeaderMap, peer: IpAddr, host: &str, secure: bool) {
     let trusted = peer.is_loopback();
     let mut chain = peer.to_string();
     if trusted && let Some(before) = headers.get(X_FORWARDED_FOR).and_then(|v| v.to_str().ok()) {
@@ -260,7 +304,9 @@ fn set_forwarded(headers: &mut HeaderMap, peer: IpAddr, host: &str) {
     if let Ok(v) = HeaderValue::from_str(&chain) {
         headers.insert(X_FORWARDED_FOR, v);
     }
-    if !trusted || !headers.contains_key(X_FORWARDED_PROTO) {
+    if secure {
+        headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static("https"));
+    } else if !trusted || !headers.contains_key(X_FORWARDED_PROTO) {
         headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static("http"));
     }
     if !trusted || !headers.contains_key(X_FORWARDED_HOST) {
@@ -277,7 +323,7 @@ fn set_forwarded(headers: &mut HeaderMap, peer: IpAddr, host: &str) {
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 async fn forward(
-    client: &Client<HttpConnector, Body>,
+    edge: &Edge,
     mut req: Request,
     port: u16,
     peer: IpAddr,
@@ -300,7 +346,7 @@ async fn forward(
     *out.uri_mut() = format!("http://127.0.0.1:{port}{path}").parse::<Uri>()?;
     *out.headers_mut() = parts.headers;
     strip_hop_by_hop(out.headers_mut());
-    set_forwarded(out.headers_mut(), peer, host);
+    set_forwarded(out.headers_mut(), peer, host, edge.secure);
     if !out.headers().contains_key(header::HOST) {
         out.headers_mut()
             .insert(header::HOST, HeaderValue::from_str(host)?);
@@ -309,7 +355,7 @@ async fn forward(
         set_upgrade(out.headers_mut(), p);
     }
 
-    let mut res = client.request(out).await?;
+    let mut res = edge.client.request(out).await?;
     if res.status() == StatusCode::SWITCHING_PROTOCOLS {
         let (Some(incoming), Some(protocol)) = (incoming, upgrade_of(res.headers())) else {
             return Err("the app switched protocols without being asked".into());
@@ -337,7 +383,11 @@ async fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::certs::TlsListener;
+    use crate::store::Store;
+    use crate::vault::Vault;
     use axum::routing::{any, get};
+    use axum::serve::ListenerExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -363,7 +413,11 @@ mod tests {
     async fn edge(apps: Vec<App>) -> u16 {
         let routes = Arc::new(Routes::build(&apps));
         let dashboard = Router::new().route("/", get(|| async { "dashboard" }));
-        serve(router(move || routes.clone(), dashboard)).await
+        serve(router(move || routes.clone(), dashboard, no_certs(), false)).await
+    }
+
+    fn no_certs() -> Arc<Certs> {
+        crate::certs::tests::open(&Store::memory(), &Vault::ephemeral())
     }
 
     async fn send(port: u16, request: &str) -> String {
@@ -502,10 +556,80 @@ mod tests {
         for name in [X_FORWARDED_FOR, X_FORWARDED_PROTO, X_FORWARDED_HOST] {
             h.insert(name, HeaderValue::from_static("fake"));
         }
-        set_forwarded(&mut h, "192.168.1.5".parse().unwrap(), "a.example");
+        set_forwarded(&mut h, "192.168.1.5".parse().unwrap(), "a.example", false);
         assert_eq!(h[X_FORWARDED_FOR], "192.168.1.5");
         assert_eq!(h[X_FORWARDED_PROTO], "http");
         assert_eq!(h[X_FORWARDED_HOST], "a.example");
+        set_forwarded(&mut h, "127.0.0.1".parse().unwrap(), "a.example", true);
+        assert_eq!(h[X_FORWARDED_PROTO], "https");
+    }
+
+    #[tokio::test]
+    async fn serves_https_and_sends_http_there() {
+        use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+        use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+        let proto =
+            |req: Request| async move { format!("proto={:?}", req.headers()["x-forwarded-proto"]) };
+        let upstream = serve(Router::new().fallback(any(proto))).await;
+        let mut web = app("web", None, upstream);
+        web.extra.domains = vec!["web.example.com".into()];
+        let routes = Arc::new(Routes::build(&[web]));
+        let certs = no_certs();
+        let pem = crate::certs::tests::self_signed(&certs, "web.example.com", 30);
+        let of = |secure| {
+            let routes = routes.clone();
+            router(move || routes.clone(), Router::new(), certs.clone(), secure)
+        };
+        let http = serve(of(false)).await;
+        assert!(
+            fetch(http, "web.example.com", "")
+                .await
+                .contains("proto=\"http\"")
+        );
+
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https = l.local_addr().unwrap().port();
+        let tls = TlsListener::new(l, certs.clone()).unwrap();
+        let service = of(true).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move { axum::serve(tls.tap_io(|_| {}), service).await.unwrap() });
+
+        let res = fetch(http, "web.example.com", "").await;
+        assert!(res.starts_with("HTTP/1.1 308"), "{res}");
+        assert!(
+            res.contains(&format!("location: https://web.example.com:{https}/a?b=1")),
+            "{res}"
+        );
+        let behind = fetch(http, "web.example.com", "X-Forwarded-For: 9.9.9.9\r\n").await;
+        assert!(behind.starts_with("HTTP/1.1 200"), "{behind}");
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(pem.as_bytes()).unwrap())
+            .unwrap();
+        let config = ClientConfig::builder_with_provider(crate::certs::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let connect = |name: &'static str| {
+            let connector = connector.clone();
+            async move {
+                let tcp = TcpStream::connect(("127.0.0.1", https)).await.unwrap();
+                connector
+                    .connect(ServerName::try_from(name).unwrap(), tcp)
+                    .await
+            }
+        };
+        let mut s = connect("web.example.com").await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: web.example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(out.contains("proto=\"https\""), "{out}");
+        assert!(connect("other.example.com").await.is_err());
     }
 
     #[tokio::test]

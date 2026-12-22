@@ -120,13 +120,17 @@ A folder with a compose.yml or werft.yml needs no berth.yml: `berth up` translat
 
 `berthd` has a built-in proxy. An app deployed as `blog` opens at `http://blog.localhost`, the project `notes` at `http://notes.localhost` and the dashboard at `http://berth.localhost`. Browsers resolve `*.localhost` on their own, so this works without DNS or a hosts file. When port 80 is taken or needs root, the proxy uses 7080 and the addresses carry that port. `berth ls` and the dashboard show the exact address, and the direct one on `127.0.0.1:<host port>` keeps working.
 
-Services in berth.yml can list their own `domains`, such as `notes.example.com`. To serve them to other machines, start the proxy on a public address:
+Services in berth.yml can list their own `domains`, such as `notes.example.com`. To serve them to other machines, start the proxy on a public address. With an email address it also gets certificates from Let's Encrypt:
 
 ```sh
-berthd --edge 0.0.0.0:80
+berthd --edge 0.0.0.0:80 --acme-email you@example.com
 ```
 
-The `.localhost` names and the dashboard still answer only on the machine itself. WebSockets and streamed responses pass through. The proxy speaks HTTP; for HTTPS, put a TLS proxy on the same machine in front of it, and its `X-Forwarded-Proto` reaches the app. Have it send `X-Forwarded-For` (Caddy and Traefik do, nginx needs `proxy_set_header`): berth uses that header to keep the `.localhost` names and the dashboard closed to visitors who come through it.
+The email address is your contact at Let's Encrypt, and passing it accepts their [terms of service](https://letsencrypt.org/repository/). Every domain then gets its own certificate, HTTPS runs on port 443 and HTTP requests are redirected there. For this to work, the domain's DNS record has to point at the machine, and ports 80 and 443 have to be reachable from the internet. berthd renews a certificate in the last third of its lifetime. If a renewal fails, the old one stays in use and berthd tries again later. `berth domains` and the app's page in the dashboard show what a name resolves to, when its certificate ends and the CA's error if there is one.
+
+The `.localhost` names and the dashboard still answer only on the machine itself. WebSockets and streamed responses pass through.
+
+You can also keep a TLS proxy of your own in front of berth, on the same machine. Its `X-Forwarded-Proto` reaches the app. Have it send `X-Forwarded-For` (Caddy and Traefik do, nginx needs `proxy_set_header`): berth uses that header to keep the `.localhost` names and the dashboard closed to visitors who come through it.
 
 ## Accounts
 
@@ -165,6 +169,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth export <name>` | print the berth.yml of a project or app, `-o <file>` to save it |
 | `berth down <project>` | remove a project's apps and network, `--volumes` for its volumes too |
 | `berth secrets <project>` | names of a project's secrets. `set <project> <KEY>` asks for the value or reads it from stdin (`--value <v>` also works), `rm <project> <KEY>` |
+| `berth domains` | domains with their app, certificate and what they resolve to. `retry <domain>` asks for a certificate again now |
 | `berth start`, `stop`, `restart <name>` | change whether an app runs |
 | `berth rm <name>` | delete an app and its container |
 | `berth logs <name>` | container output, `-f` to follow, `--tail <n>` for more or less history |
@@ -191,11 +196,15 @@ berthd --listen 127.0.0.1:7070 --edge 127.0.0.1:80 --data /path/to/data
 | --- | --- | --- |
 | `--listen <addr>` | `BERTH_LISTEN` | `127.0.0.1:7070` |
 | `--edge <addr>` | `BERTH_EDGE` | `127.0.0.1:80`, or `127.0.0.1:7080` when that is not available. `off` runs without the proxy |
+| `--acme-email <email>` | `BERTH_ACME_EMAIL` | none; setting it turns on HTTPS for domains |
+| `--edge-tls <addr>` | `BERTH_EDGE_TLS` | port 443 on the address of `--edge` |
+| `--acme-directory <url>` | `BERTH_ACME_DIRECTORY` | Let's Encrypt; any CA that speaks ACME with HTTP-01 works |
+| `--acme-ca-root <file>` | `BERTH_ACME_CA_ROOT` | system roots; PEM file for a private CA |
 | `--data <dir>` | `BERTH_DATA` | `~/.local/share/berth`, `~/Library/Application Support/berth` on macOS, `%LOCALAPPDATA%\berth` on Windows |
 
-The data directory holds `berth.db` and `secrets.key`, the key that encrypts secrets (ChaCha20-Poly1305). Back them up together: secrets cannot be read without the key.
+The data directory holds `berth.db` and `secrets.key`, the key that encrypts secrets and the private keys of certificates (ChaCha20-Poly1305). Back them up together: neither can be read without the key.
 
-berthd speaks plain HTTP. On anything but a loopback address it warns at startup, because passwords and tokens would cross the network unencrypted; put a TLS proxy in front first. Docker is found through `DOCKER_HOST`, otherwise the local socket or named pipe.
+The API and dashboard port (`--listen`) speaks plain HTTP. On anything but a loopback address berthd warns at startup, because passwords and tokens would cross the network unencrypted; put a TLS proxy in front first. Docker is found through `DOCKER_HOST`, otherwise the local socket or named pipe.
 
 ### API
 
@@ -219,6 +228,8 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `DELETE` | `/api/projects/{name}?volumes=true` | take a project down |
 | `GET` | `/api/secrets/{project}` | secret names, who set them and when |
 | `PUT`, `DELETE` | `/api/secrets/{project}/{key}` | `{"value"}` sets a secret, `DELETE` removes it |
+| `GET` | `/api/domains` | domains with DNS addresses, certificate state, end date and last error |
+| `POST` | `/api/domains/{domain}/retry` | ask for a certificate again now |
 | `GET` | `/api/jobs`, `/api/jobs/{id}` | recent jobs, their steps and build output |
 | `GET` | `/api/events` | server-sent events: `apps` when something changed, `job` on every job update |
 | `PATCH` | `/api/account` | your name and email |

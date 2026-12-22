@@ -13,7 +13,26 @@ export BERTH_EDGE=$edge
 berth="$bin/berth"
 app_url=http://127.0.0.1:18080
 
+# Pebble is Let's Encrypt's test CA. It must resolve the test domain, so this needs /etc/hosts.
+secure=secure.e2e.test
+if [ -n "${CI:-}" ]; then
+  echo "127.0.0.1 $secure" | sudo tee -a /etc/hosts >/dev/null
+  pebble=ghcr.io/letsencrypt/pebble:2.10.3
+  docker create --name e2e-pebble-files "$pebble" >/dev/null
+  docker cp e2e-pebble-files:/test "$BERTH_DATA/pebble" >/dev/null
+  docker rm e2e-pebble-files >/dev/null
+  sed -i 's/"httpPort": *[0-9]*/"httpPort": 18100/' "$BERTH_DATA/pebble/config/pebble-config.json"
+  docker run -d --name e2e-pebble --network host -v "$BERTH_DATA/pebble:/test:ro" \
+    -e PEBBLE_VA_NOSLEEP=1 "$pebble" -config /test/config/pebble-config.json >/dev/null
+  export BERTH_EDGE_TLS=127.0.0.1:18443
+  export BERTH_ACME_EMAIL=owner@e2e.test
+  export BERTH_ACME_DIRECTORY=https://localhost:14000/dir
+  export BERTH_ACME_CA_ROOT="$BERTH_DATA/pebble/certs/pebble.minica.pem"
+fi
+
 cleanup() {
+  docker rm -f e2e-pebble e2e-pebble-files berth-secure-web >/dev/null 2>&1 || true
+  docker network rm berth-secure >/dev/null 2>&1 || true
   pkill -f "$bin/berthd" || true
   docker rm -f berth-web berth-broken berth-hello-web berth-hello-api >/dev/null 2>&1 || true
   docker volume rm berth-hello_data >/dev/null 2>&1 || true
@@ -209,5 +228,34 @@ via fromcompose.localhost / | grep -q "Name: composed" || fail "the project name
 [ "$(docker inspect -f '{{.Id}}' berth-fromcompose-web)" = "$before" ] || fail "a new domain replaced the container"
 "$berth" down fromcompose
 [ "$(code_of composed.example.com)" = 404 ] || fail "the domain still routes after down"
+
+if [ -n "${CI:-}" ]; then
+  say "a domain gets a certificate and HTTP goes to HTTPS"
+  mkdir -p "$BERTH_DATA/secure"
+  cat >"$BERTH_DATA/secure/berth.yml" <<YML
+schema: 1
+name: secure
+services:
+  web:
+    image: traefik/whoami
+    port: 80
+    domains: [$secure, missing.e2e.test]
+YML
+  "$berth" up "$BERTH_DATA/secure"
+  for _ in $(seq 1 60); do
+    domains=$("$berth" domains)
+    if grep -q "^$secure .*valid" <<<"$domains" && grep -q "no DNS record" <<<"$domains"; then break; fi
+    sleep 1
+  done
+  echo "$domains"
+  grep -q "^$secure .*valid" <<<"$domains" || { docker logs --tail 40 e2e-pebble; fail "no certificate for $secure"; }
+  grep -q "missing.e2e.test has no DNS record" <<<"$domains" || fail "the missing DNS record is not named"
+  curl -fsSk https://localhost:15000/roots/0 >"$BERTH_DATA/issuer.pem"
+  curl -fsS --cacert "$BERTH_DATA/issuer.pem" "https://$secure:18443/" | grep -qi "X-Forwarded-Proto: https" || fail "HTTPS does not reach the app"
+  [ "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "http://$secure:18100/a")" = "308 https://$secure:18443/a" ] || fail "HTTP is not sent to HTTPS"
+  "$berth" ls | grep -q "https://$secure:18443" || fail "ls does not show the https address"
+  "$berth" domains retry missing.e2e.test
+  "$berth" down secure
+fi
 
 say "ok"
