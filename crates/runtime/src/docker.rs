@@ -161,17 +161,21 @@ impl Runtime for Docker {
             ..Default::default()
         };
         let mut exposed = None;
-        if let Some(p) = &spec.port {
-            let key = format!("{}/tcp", p.container);
-            exposed = Some(vec![key.clone()]);
-            let mut bindings = HashMap::new();
-            bindings.insert(
-                key,
-                Some(vec![PortBinding {
-                    host_ip: Some(p.host_ip.to_string()),
+        if !spec.ports.is_empty() {
+            let mut bindings: HashMap<String, Option<Vec<PortBinding>>> = HashMap::new();
+            for p in &spec.ports {
+                let key = format!("{}/{}", p.container, if p.udp { "udp" } else { "tcp" });
+                let binding = PortBinding {
+                    host_ip: p.host_ip.map(|ip| ip.to_string()),
                     host_port: Some(p.host.to_string()),
-                }]),
-            );
+                };
+                bindings
+                    .entry(key)
+                    .or_default()
+                    .get_or_insert_default()
+                    .push(binding);
+            }
+            exposed = Some(bindings.keys().cloned().collect());
             host_config.port_bindings = Some(bindings);
         }
         if !spec.mounts.is_empty() {

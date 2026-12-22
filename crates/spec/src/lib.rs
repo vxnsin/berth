@@ -4,6 +4,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub mod convert;
+mod port;
+
+pub use port::Port;
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_APP_NAME: usize = 40;
@@ -30,6 +33,9 @@ pub struct Service {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_port: Option<u16>,
+    /// Published as they are, without the proxy, and open to other devices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<Port>,
     #[serde(default, skip_serializing_if = "Expose::is_local")]
     pub expose: Expose,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -433,6 +439,11 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
         );
     }
     let mut host_ports: BTreeMap<u16, &str> = BTreeMap::new();
+    let mut published: BTreeMap<(u16, bool), &str> = file
+        .services
+        .iter()
+        .filter_map(|(k, s)| Some(((s.host_port?, false), k.as_str())))
+        .collect();
     let mut domains: BTreeMap<&str, &str> = BTreeMap::new();
     let mut routed: BTreeMap<&str, &str> = BTreeMap::new();
     let candidates: Vec<&str> = file
@@ -512,6 +523,20 @@ pub fn check(file: &BerthFile, text: &str) -> Vec<Problem> {
                 c.at(
                     &["services", k, "host_port"],
                     format!("host_port {h} is also used by '{other}'"),
+                );
+            }
+        }
+        if !s.ports.is_empty() && s.expose == Expose::Internal {
+            c.at(
+                &["services", k, "ports"],
+                "an internal service publishes no ports",
+            );
+        }
+        for p in &s.ports {
+            if let Some(other) = published.insert((p.host, p.udp), k) {
+                c.at(
+                    &["services", k, "ports"],
+                    format!("port {}/{} is already used by '{other}'", p.host, p.proto()),
                 );
             }
         }
@@ -972,6 +997,21 @@ services:
         assert_eq!(p.len(), 1, "{p:?}");
         assert_eq!(p[0].line, 8);
         assert!(p[0].message.contains("BAD-KEY"));
+    }
+
+    #[test]
+    fn extra_ports_are_read_and_checked() {
+        let f = parse("schema: 1\nname: cam\nservices:\n  app:\n    image: x\n    ports: [1935, '5060:60/udp']\n").unwrap();
+        let ports = &f.services["app"].ports;
+        assert_eq!((ports[0].host, ports[0].container), (1935, 1935));
+        assert!(ports[1].udp);
+        let text = "schema: 1\nname: cam\nservices:\n  a:\n    image: x\n    port: 80\n    host_port: 1935\n  b:\n    image: x\n    ports: [1935, 1935/udp]\n  c:\n    image: x\n    expose: internal\n    ports: [7000]\n";
+        let p = problems(text);
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(p[0].line == 10 && p[0].message == "port 1935/tcp is already used by 'a'");
+        assert!(p[1].line == 14 && p[1].message.contains("publishes no ports"));
+        let p = problems("schema: 1\nname: cam\nservices:\n  a:\n    image: x\n    ports: [web]\n");
+        assert!(p[0].message.contains("not a port like"), "{p:?}");
     }
 
     #[test]

@@ -89,6 +89,17 @@
           "description": "Port on 127.0.0.1 to publish it on. berth picks one from 20000 up when left out.",
           "$ref": "#/$defs/port"
         },
+        "ports": {
+          "description": "More ports to publish as they are, without berth's proxy. Other devices reach them, unless an entry starts with 127.0.0.1:. Like 1935, 8443:443 (host:container) or 5060:5060/udp.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/port" },
+              { "type": "string", "pattern": "^((\\[[0-9a-fA-F:.]+\\]|[0-9.]+):[0-9]{1,5}:|[0-9]{1,5}:)?[0-9]{1,5}(/(tcp|udp))?$" }
+            ]
+          }
+        },
         "expose": {
           "description": "local: published on 127.0.0.1. lan: also reachable from the local network by name once `berth lan on` is set. internal: only other services of this project reach it, by service name.",
           "enum": ["local", "lan", "internal"],

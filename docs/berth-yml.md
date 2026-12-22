@@ -48,6 +48,7 @@ Every service has either `image` or `build`.
 | `port` | port the container listens on |
 | `expose` | `local` (default) publishes `port` on `127.0.0.1`. `lan` does the same and gives the service a name in the local network, see below. `internal` publishes nothing; other services of the project still reach it |
 | `host_port` | port on `127.0.0.1` for a `local` service. Without it berth picks a free one from 20000 up, which can change with a deploy. A fixed port means a short break on every deploy, since the old container has to leave it first |
+| `ports` | more ports to publish, for anything that is not a website: `[1935, "5060:5060/udp"]`, see below |
 | `domains` | host names the proxy forwards to this service, like `[notes.example.com]`, see below. Needs `port` and `expose: local` or `lan` |
 | `redirects` | host names that send visitors to the first of `domains`, like `[www.notes.example.com]` |
 | `path` | serves a path like `/api` under the names of the project's main service, see below. `strip_path: true` removes it before the service sees the request |
@@ -84,6 +85,26 @@ With `expose: lan` other devices in your network reach the service at `http://<p
 The proxy passes the original `Host` header on and sets `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`.
 
 With `berthd --acme-email you@example.com` every domain gets its own certificate from Let's Encrypt, and HTTP requests to it are sent to HTTPS. Let's Encrypt checks a domain by calling it on port 80, so its DNS record has to point at this machine and port 80 has to be reachable from the internet. `berth domains` shows what each name resolves to, when its certificate ends and what went wrong if there is none.
+
+## More ports
+
+`port` is the one the proxy, domains and the health check use. Servers that speak something other than HTTP, such as RTMP, a game or DNS, list their ports in `ports`:
+
+```yaml
+services:
+  app:
+    image: ghcr.io/vxnsin/tally
+    port: 8080
+    ports:
+      - 1935
+      - "8443:443"
+      - "5060:5060/udp"
+      - "127.0.0.1:9000:9000"
+```
+
+An entry is `<host port>:<container port>`, or one number for both, with `/udp` for UDP. **These ports are open to every device that reaches the machine**, whatever `expose` says and whether or not `berth lan` is on. Docker opens them past firewalls such as ufw. Put `127.0.0.1:` in front to keep one on the machine itself. The proxy, `login` and certificates do not cover them.
+
+A host port belongs to one service on the whole harbor. A service with `ports` has a short break on every deploy, since the old container has to leave them first. `port` may be left out for a service that has only `ports`; `expose: internal` and `ports` exclude each other.
 
 ## Paths, login and headers
 
@@ -147,7 +168,7 @@ Anything without a counterpart in berth is listed, both on the terminal and as c
 | compose | berth.yml |
 | --- | --- |
 | `image`, `build` (`context`, `dockerfile`, `args`), `command` | the same fields |
-| `ports` | the first TCP port becomes `port` and its published port `host_port`, except host port 80, which is left to berth's proxy; further ports stay reachable inside the project; UDP ports are left out |
+| `ports` | the first TCP port becomes `port` and its published port `host_port`, except host port 80, which is left to berth's proxy; further ports and UDP ports become `ports` when compose names their host port |
 | no `ports` | `expose: internal`, with `port` from `expose` if given |
 | `environment` | `env`. `${VAR:-default}` takes the default. A value that compose fills in from the shell is listed. |
 | `env_file`, and `${VAR}` for a variable in `.env` | `secrets`, with the `berth secrets set` commands to run; values are never copied into berth.yml |

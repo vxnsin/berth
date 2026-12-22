@@ -8,7 +8,7 @@ use berth_runtime::{
     BuildRequest, ContainerInfo, ContainerSpec, ContainerState, LABEL_APP, LABEL_SPEC,
     NetworkAttach, PortMap, Runtime, RuntimeError,
 };
-use berth_spec::{BerthFile, Expose, app_name, valid_env_key, valid_name};
+use berth_spec::{BerthFile, Expose, Port, app_name, valid_env_key, valid_name};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -295,6 +295,10 @@ pub fn spec_for(app: &App, revs: &BTreeMap<String, String>) -> ContainerSpec {
             },
         ));
     }
+    // Only when set, so that containers from before `ports` existed keep their hash.
+    for p in &app.extra.ports {
+        canonical.push_str(&format!("\0port {p}"));
+    }
     if let Some(pin) = &app.extra.pin {
         canonical.push_str(&format!("\0pin {pin}"));
     }
@@ -311,14 +315,23 @@ pub fn spec_for(app: &App, revs: &BTreeMap<String, String>) -> ContainerSpec {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
-        port: match (app.port, app.host_port) {
-            (Some(container), Some(host)) => Some(PortMap {
+        ports: app
+            .port
+            .zip(app.host_port)
+            .map(|(container, host)| PortMap {
                 container,
                 host,
-                host_ip: LOCALHOST,
-            }),
-            _ => None,
-        },
+                host_ip: Some(LOCALHOST),
+                udp: false,
+            })
+            .into_iter()
+            .chain(app.extra.ports.iter().map(|p| PortMap {
+                container: p.container,
+                host: p.host,
+                host_ip: p.ip,
+                udp: p.udp,
+            }))
+            .collect(),
         mounts: app
             .extra
             .volumes
@@ -330,6 +343,17 @@ pub fn spec_for(app: &App, revs: &BTreeMap<String, String>) -> ContainerSpec {
         nano_cpus: app.extra.cpus.map(|c| (c * 1e9) as i64),
         labels,
     }
+}
+
+fn tcp_ports(app: &App) -> impl Iterator<Item = u16> + use<> {
+    let extra: Vec<u16> = app
+        .extra
+        .ports
+        .iter()
+        .filter(|p| !p.udp)
+        .map(|p| p.host)
+        .collect();
+    app.host_port.into_iter().chain(extra)
 }
 
 fn is_up(c: &ContainerInfo) -> bool {
@@ -651,7 +675,7 @@ impl<R: Runtime> Engine<R> {
             .list()?
             .into_iter()
             .filter(|a| a.name != exclude)
-            .filter_map(|a| a.host_port)
+            .flat_map(|a| tcp_ports(&a))
             .collect();
         let new_ports = self.new_ports.lock().unwrap().clone();
         HOST_PORTS
@@ -681,6 +705,43 @@ impl<R: Runtime> Engine<R> {
         }
     }
 
+    /// Whether other apps or berth's proxy hold one of an app's extra ports.
+    fn check_ports(
+        &self,
+        name: &str,
+        ports: &[Port],
+        project: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let apps = self.store.list()?;
+        for p in ports {
+            if !p.udp && self.edge_port() == Some(p.host) {
+                return Err(EngineError::Conflict(format!(
+                    "port {} is used by berth's proxy",
+                    p.host
+                )));
+            }
+            let holds = |a: &&App| {
+                a.name != name
+                    && (project.is_none() || a.project.as_deref() != project)
+                    && (a
+                        .extra
+                        .ports
+                        .iter()
+                        .any(|o| (o.host, o.udp) == (p.host, p.udp))
+                        || (!p.udp && a.host_port == Some(p.host)))
+            };
+            if let Some(o) = apps.iter().find(holds) {
+                return Err(EngineError::Conflict(format!(
+                    "port {}/{} is used by '{}'",
+                    p.host,
+                    p.proto(),
+                    o.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Apps of `project` do not count: within a project berth.yml settles who gets which port.
     fn host_port_taken(
         &self,
@@ -690,7 +751,7 @@ impl<R: Runtime> Engine<R> {
     ) -> Result<bool, EngineError> {
         Ok(self.store.list()?.into_iter().any(|a| {
             a.name != name
-                && a.host_port == Some(port)
+                && tcp_ports(&a).any(|p| p == port)
                 && (project.is_none() || a.project.as_deref() != project)
         }))
     }
@@ -870,6 +931,7 @@ impl<R: Runtime> Engine<R> {
                 target.n
             )));
         }
+        self.check_ports(name, &next.extra.ports, None)?;
         next.host_port = self.host_port_for(
             name,
             next.port.filter(|_| next.expose.published()),
@@ -1160,12 +1222,19 @@ impl<R: Runtime> Engine<R> {
                     "host port {h} of '{svc}' is used by another app"
                 )));
             }
+            self.check_ports(&app, &s.ports, Some(name))?;
             images.insert(svc.clone(), image);
         }
 
         let ts = now();
-        let mut reserved: BTreeSet<u16> =
-            file.services.values().filter_map(|s| s.host_port).collect();
+        let mut reserved: BTreeSet<u16> = file
+            .services
+            .values()
+            .flat_map(|s| {
+                let extra = s.ports.iter().filter(|p| !p.udp).map(|p| p.host);
+                s.host_port.into_iter().chain(extra)
+            })
+            .collect();
         let mut planned = Vec::new();
         for svc in &order {
             let s = &file.services[svc];
@@ -1203,6 +1272,7 @@ impl<R: Runtime> Engine<R> {
                     login: s.login.clone(),
                     headers: s.headers.clone(),
                     fixed_port: s.host_port.is_some(),
+                    ports: s.ports.clone(),
                     pin: None,
                 },
             };
@@ -1640,9 +1710,9 @@ impl<R: Runtime> Engine<R> {
         let id = self.runtime.create(spec).await.map_err(|e| e.to_string())?;
         self.step_ok(job);
         let target = spec
-            .port
-            .as_ref()
-            .map(|p| format!("{}:{}", p.host_ip, p.host))
+            .ports
+            .iter()
+            .find_map(|p| Some(format!("{}:{}", p.host_ip?, p.host)))
             .unwrap_or_else(|| spec.name.clone());
         self.step(job, "start", &target);
         self.runtime.start(&id).await.map_err(|e| e.to_string())?;
@@ -1657,6 +1727,7 @@ impl<R: Runtime> Engine<R> {
         app.port.is_some()
             && app.extra.volumes.is_empty()
             && !app.extra.fixed_port
+            && app.extra.ports.is_empty()
             && (app.host_port.is_none() || self.edge_port().is_some())
     }
 
@@ -2369,8 +2440,8 @@ services:
         assert_eq!(info.state, ContainerState::Running);
         assert_eq!(spec.name, "berth-web");
         assert_eq!(spec.network, None);
-        let port = spec.port.as_ref().unwrap();
-        assert_eq!(port.host_ip, LOCALHOST);
+        let port = &spec.ports[0];
+        assert_eq!(port.host_ip, Some(LOCALHOST));
         assert_eq!(Some(port.host), app.host_port);
         let v = e.app_view("web").await.unwrap();
         assert_eq!(v.status, "running");
@@ -2434,7 +2505,7 @@ services:
         assert_eq!((all.len(), all[0].0.name.as_str()), (1, "berth-web"));
         let after = stored(&e).host_port;
         assert_ne!(before, after);
-        assert_eq!(all[0].1.port.as_ref().map(|p| p.host), after);
+        assert_eq!(all[0].1.ports.first().map(|p| p.host), after);
         assert!(e.new_ports.lock().unwrap().is_empty());
         e.reconcile_all().await.unwrap();
         assert_eq!(e.runtime.snapshot()[0].0.id, "c1", "it is what berth wants");
@@ -2775,7 +2846,7 @@ services:
         );
 
         let db = e.runtime.spec("berth-shop-db");
-        assert_eq!(db.port, None, "internal services get no host port");
+        assert_eq!(db.ports, [], "internal services get no host port");
         assert_eq!(db.command.as_deref().unwrap()[0], "postgres");
         assert_eq!(
             db.network,
@@ -2794,7 +2865,7 @@ services:
 
         let web = e.runtime.spec("berth-shop-web");
         assert!(web.image.starts_with("sha256:"));
-        assert!(web.port.is_some());
+        assert!(!web.ports.is_empty());
         assert!(web.env.contains(&("API_KEY".into(), "s3cret".into())));
         assert!(web.env.contains(&("MODE".into(), "prod".into())));
         assert_eq!(web.memory, Some(256 << 20));
@@ -2969,6 +3040,44 @@ services:
 
         shop_running(&e).await;
         assert!(e.export("shop-web").unwrap().contains("name: shop"));
+    }
+
+    #[tokio::test]
+    async fn extra_ports_are_published_and_belong_to_one_app() {
+        let e = engine();
+        e.set_edge_port(7080);
+        let up = |name: &str, ports: &str| {
+            let file = format!(
+                "schema: 1\nname: {name}\nservices:\n  app:\n    image: nginx\n    port: 80\n    ports: {ports}\n"
+            );
+            let builds = BTreeMap::new();
+            e.apply_project(name, ProjectInput { file, builds }, "owner@test")
+        };
+        let (_, jobs) = up("cam", "[1935, '127.0.0.1:20000:9/udp']").unwrap();
+        wait_all(&e, &jobs).await;
+        let app = e.store.get("cam-app").unwrap().unwrap();
+        assert!(!e.can_overlap(&app));
+        let ports = e.runtime.spec("berth-cam-app").ports;
+        assert_eq!(ports.len(), 3);
+        assert_eq!(
+            (ports[1].host, ports[1].host_ip, ports[1].udp),
+            (1935, None, false)
+        );
+        assert_eq!((ports[2].host_ip, ports[2].udp), (Some(LOCALHOST), true));
+
+        let err = |r: Result<(berth_spec::BerthFile, Vec<JobRef>), EngineError>| {
+            r.err().unwrap().to_string()
+        };
+        assert!(err(up("two", "[1935]")).contains("port 1935/tcp is used by 'cam-app'"));
+        assert!(err(up("two", "[7080]")).contains("berth's proxy"));
+        let mut i = input("web", "nginx");
+        i.host_port = Some(1935);
+        assert!(e.apply(i).is_err());
+        let (_, jobs) = up("two", "[1935/udp]").unwrap();
+        wait_all(&e, &jobs).await;
+        let (_, jobs) = up("cam", "[1936]").unwrap();
+        wait_all(&e, &jobs).await;
+        assert_eq!(e.runtime.spec("berth-cam-app").ports[1].host, 1936);
     }
 
     #[tokio::test]

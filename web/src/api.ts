@@ -27,6 +27,7 @@ export type App = {
   service: string | null;
   expose: "local" | "lan" | "internal";
   command?: string[];
+  ports?: string[];
   volumes: Record<string, string>;
   secrets: string[];
   domains: string[];

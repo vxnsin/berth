@@ -387,6 +387,12 @@ export function AppDetail({ name, jobParam }: { name: string; jobParam: number |
                     </dd>
                   </div>
                 )}
+                {a.ports && a.ports.length > 0 && (
+                  <div>
+                    <dt>ports</dt>
+                    <dd className="m">{a.ports.join(", ")}</dd>
+                  </div>
+                )}
                 {Object.keys(a.volumes).length > 0 && (
                   <div>
                     <dt>volumes</dt>

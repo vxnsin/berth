@@ -18,7 +18,9 @@ pub const LABEL_SPEC: &str = "berth.spec";
 pub struct PortMap {
     pub container: u16,
     pub host: u16,
-    pub host_ip: IpAddr,
+    /// None is every address of the machine.
+    pub host_ip: Option<IpAddr>,
+    pub udp: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +29,7 @@ pub struct ContainerSpec {
     pub image: String,
     pub command: Option<Vec<String>>,
     pub env: Vec<(String, String)>,
-    pub port: Option<PortMap>,
+    pub ports: Vec<PortMap>,
     /// Named volume and the path it is mounted at.
     pub mounts: Vec<(String, String)>,
     pub network: Option<NetworkAttach>,

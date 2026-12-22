@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_yaml_ng::{Mapping, Value};
 
 use crate::{
-    BerthFile, Build, BuildSpec, Command, Expose, Health, MAX_APP_NAME, Resources, SCHEMA_VERSION,
-    Scalar, Service, valid_env_key, valid_name,
+    BerthFile, Build, BuildSpec, Command, Expose, Health, MAX_APP_NAME, Port, Resources,
+    SCHEMA_VERSION, Scalar, Service, valid_env_key, valid_name,
 };
 
 pub const SCHEMA_COMMENT: &str = "# yaml-language-server: $schema=https://raw.githubusercontent.com/vxnsin/berth/main/schema/berth.schema.json";
@@ -292,6 +292,14 @@ pub fn from_compose(
             ));
             s.host_port = None;
         }
+        s.ports.retain(|p| {
+            let free = p.udp || used_host_ports.insert(p.host);
+            if !free {
+                cx.notes
+                    .push(format!("{svc}: left out port {p}, its host port is taken"));
+            }
+            free
+        });
     }
     if !cx.secret_hint.is_empty() {
         let cmds: Vec<String> = cx
@@ -458,15 +466,33 @@ fn compose_port(v: &Value) -> Result<(Option<u16>, u16), String> {
     }
 }
 
+/// The same port as an entry of `ports`, if compose names the host port.
+fn compose_extra(v: &Value) -> Option<Port> {
+    match v {
+        Value::String(s) if s.contains(':') => s.parse().ok(),
+        Value::Mapping(m) => {
+            let field = |k| get(m, k).and_then(text);
+            let ip = field("host_ip").map_or(String::new(), |ip| format!("{ip}:"));
+            let proto = field("protocol").unwrap_or_else(|| "tcp".into());
+            format!("{ip}{}:{}/{proto}", field("published")?, field("target")?)
+                .parse()
+                .ok()
+        }
+        _ => None,
+    }
+}
+
 fn compose_ports(cx: &mut ComposeCtx, svc: &str, m: &Mapping, s: &mut Service) {
     let mut ports = Vec::new();
     if let Some(Value::Sequence(items)) = get(m, "ports") {
         for p in items {
-            match compose_port(p) {
-                Ok(p) => ports.push(p),
-                Err(raw) => cx.notes.push(format!(
-                    "{svc}: left out port {raw}; berth publishes one TCP port per service"
+            match (compose_port(p), compose_extra(p)) {
+                (Ok(p), _) if ports.is_empty() => ports.push(p),
+                (_, Some(extra)) => s.ports.push(extra),
+                (Ok((_, c)), None) => cx.notes.push(format!(
+                    "{svc}: port {c} has no fixed host port, so it stays reachable only inside the project"
                 )),
+                (Err(raw), None) => cx.notes.push(format!("{svc}: left out port {raw}")),
             }
         }
     }
@@ -479,16 +505,11 @@ fn compose_ports(cx: &mut ComposeCtx, svc: &str, m: &Mapping, s: &mut Service) {
             ));
         }
         s.expose = Expose::Local;
-        if ports.len() > 1 {
-            let rest: Vec<String> = ports[1..].iter().map(|(_, c)| c.to_string()).collect();
-            cx.notes.push(format!(
-                "{svc}: only port {port} is published; {} stay reachable inside the project",
-                rest.join(", ")
-            ));
-        }
         return;
     }
-    s.expose = Expose::Internal;
+    if s.ports.is_empty() {
+        s.expose = Expose::Internal;
+    }
     if let Some(p) = strings(get(m, "expose"))
         .first()
         .and_then(|p| p.split('/').next()?.parse().ok())
@@ -1255,7 +1276,7 @@ services:
     build:
       context: .
       args: { MODE: prod }
-    ports: ["127.0.0.1:3000:3000", "9229:9229", "5060:5060/udp"]
+    ports: ["127.0.0.1:3000:3000", "9229:9229", "5060:5060/udp", "7000", "8000-8010:8000-8010"]
     environment:
       DB_HOST: db
       DB_PASSWORD: ${DB_PASSWORD}
@@ -1288,6 +1309,8 @@ networks:
         let app = &f.services["wiki-app"];
         assert_eq!(app.port, Some(3000));
         assert_eq!(app.host_port, Some(3000));
+        let ports: Vec<_> = app.ports.iter().map(Port::to_string).collect();
+        assert_eq!(ports, ["9229:9229", "5060:5060/udp"]);
         assert_eq!(app.expose, Expose::Local);
         assert_eq!(app.env["DB_HOST"], Scalar::Text("db".into()));
         assert_eq!(app.env["LOG"], Scalar::Text("info".into()));
@@ -1303,8 +1326,8 @@ networks:
             "networks",
             "privileged",
             "replicas: 2",
-            "5060:5060/udp",
-            "only port 3000",
+            "port 7000 has no fixed host port",
+            "left out port 8000-8010:8000-8010",
             "folder ./uploads",
             "POSTGRES_PASSWORD takes its value from the shell",
             "berth secrets set wiki API_TOKEN",

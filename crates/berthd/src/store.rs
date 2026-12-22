@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use berth_spec::{Expose, Health};
+use berth_spec::{Expose, Health, Port};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +83,9 @@ pub struct Extra {
     /// The host port was asked for, so a deploy must not move the app to another one.
     #[serde(default)]
     pub fixed_port: bool,
+    /// Published besides `port`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<Port>,
     /// Image id that runs instead of whatever `image` points at now; set by a rollback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,

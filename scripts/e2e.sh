@@ -236,7 +236,7 @@ cat >"$cmp/compose.yml" <<'YML'
 services:
   web:
     image: traefik/whoami
-    ports: ["18090:80"]
+    ports: ["18090:80", "18091:80"]
     environment:
       WHOAMI_NAME: composed
     restart: unless-stopped
@@ -247,6 +247,7 @@ echo "$out"
 grep -q "using compose.yml" <<<"$out" || fail "up did not say it used compose.yml"
 grep -q "left out 'privileged'" <<<"$out" || fail "up did not name the left-out key"
 curl -fsS http://127.0.0.1:18090 | grep -q "Name: composed" || fail "the compose service does not answer"
+curl -fsS "http://$(hostname -I | cut -d' ' -f1):18091" | grep -q "Name: composed" || fail "the extra port does not answer from outside"
 
 say "export prints the project as berth.yml, and new writes one"
 "$berth" export fromcompose | grep -q "WHOAMI_NAME: composed" || fail "export lacks the env"
