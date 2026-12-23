@@ -43,6 +43,23 @@ pub fn causes(e: &dyn std::error::Error) -> String {
     last.to_string()
 }
 
+/// Where a page redirects to, without going there.
+pub async fn redirect(http: &Http, url: &str, time: Duration) -> Result<String, String> {
+    let req = Request::head(url)
+        .header(header::USER_AGENT, "berth")
+        .body(Body::empty())
+        .map_err(|e| e.to_string())?;
+    let res = tokio::time::timeout(time, http.request(req))
+        .await
+        .map_err(|_| "the answer took too long".to_owned())?
+        .map_err(|e| causes(&e))?;
+    res.headers()
+        .get(header::LOCATION)
+        .and_then(|l| l.to_str().ok())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("no redirect, but {}", res.status().as_u16()))
+}
+
 /// Loads a file and follows redirects, but never from HTTPS to HTTP.
 pub async fn get(http: &Http, url: &str, limit: usize, time: Duration) -> Result<Vec<u8>, String> {
     let load = async {

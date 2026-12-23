@@ -356,6 +356,12 @@ fn newer(than: &str, version: &str) -> bool {
     }
 }
 
+/// The tag in the address of a release page.
+fn tag_of(url: &str) -> Option<&str> {
+    let page = format!("https://github.com/{REPO}/releases/tag/");
+    url.strip_prefix(&page).filter(|t| !t.is_empty())
+}
+
 fn check_sum(sums: &str, name: &str, data: &[u8]) -> Result<(), String> {
     let want = sums
         .lines()
@@ -462,17 +468,32 @@ impl Updater {
             Some(b) => format!("{b}/latest.json"),
             None => format!("https://api.github.com/repos/{REPO}/releases/latest"),
         };
-        let text = http::get(&self.http, &url, 1 << 20, Duration::from_secs(20)).await?;
-        let l: Latest =
-            serde_json::from_slice(&text).map_err(|e| format!("cannot read the release: {e}"))?;
+        let l: Latest = match http::get(&self.http, &url, 1 << 20, Duration::from_secs(20)).await {
+            Ok(text) => serde_json::from_slice(&text)
+                .map_err(|e| format!("cannot read the release: {e}"))?,
+            // GitHub's API answers 60 times an hour for one address, its pages have no such limit.
+            Err(e) if self.base.is_none() => {
+                let page = format!("https://github.com/{REPO}/releases/latest");
+                let to = http::redirect(&self.http, &page, Duration::from_secs(20)).await;
+                let to = to.map_err(|_| e.clone())?;
+                Latest {
+                    tag_name: tag_of(&to).ok_or(e)?.to_owned(),
+                    body: None,
+                    html_url: to,
+                }
+            }
+            Err(e) => return Err(e),
+        };
         let version = l.tag_name.trim_start_matches('v').to_owned();
         if numbers(&version).is_none() {
             return Err(format!("'{}' is not a version", l.tag_name));
         }
         let mut s = self.shown.lock().unwrap();
+        let known = s.latest.take().filter(|r| r.version == version);
+        let notes = l.body.or(known.map(|r| r.notes));
         s.latest = Some(Release {
             version,
-            notes: l.body.unwrap_or_default(),
+            notes: notes.unwrap_or_default(),
             // Shown as a link, so nothing but a web address.
             url: Some(l.html_url)
                 .filter(|u| u.starts_with("https://"))
@@ -587,6 +608,14 @@ pub mod tests {
 
     pub fn open(store: &Store) -> Arc<Updater> {
         Updater::new(Place::new(Path::new("data")).unwrap(), store.clone()).unwrap()
+    }
+
+    #[test]
+    fn reads_the_version_from_the_release_page() {
+        let page = "https://github.com/vxnsin/berth/releases";
+        assert_eq!(tag_of(&format!("{page}/tag/v0.7.0")), Some("v0.7.0"));
+        assert_eq!(tag_of(page), None);
+        assert_eq!(tag_of("https://example.com/releases/tag/v9.0.0"), None);
     }
 
     #[test]
