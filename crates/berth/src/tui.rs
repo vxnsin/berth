@@ -343,7 +343,7 @@ impl Ui {
     fn draw_head(&self, f: &mut Frame, area: Rect) {
         let mut line = vec![
             Span::styled(
-                " ▓▒░ berth ",
+                " ■ berth ",
                 Style::new().fg(RED).add_modifier(Modifier::BOLD),
             ),
             Span::styled(self.base.clone(), Style::new().fg(DIM)),

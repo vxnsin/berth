@@ -15,6 +15,14 @@ const DIM: &str = "90";
 const BOLD: &str = "1";
 const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/// The bollard and the name from assets/wordmark.svg, two pixels per character.
+const LOGO: [(&str, &str); 4] = [
+    ("▄███▄", "  █                  █    █"),
+    (" ███ ", "  █▀▀▀▄ ▄▀▀▀▄ █▄▀▀▄ ▀█▀▀  █▀▀▀▄"),
+    ("▄███▄", "  █   █ █▀▀▀▀ █      █  ▄ █   █"),
+    ("▀▀▀▀▀", "  ▀▀▀▀   ▀▀▀▀ ▀       ▀▀  ▀   ▀"),
+];
+
 /// println! with colors.
 macro_rules! say {
     () => { ::std::println!() };
@@ -171,7 +179,15 @@ pub fn help(s: &str) -> String {
     }
     let mut lines = s.lines();
     let title = lines.next().unwrap_or_default();
-    let mut out = format!("{} {}\n", paint(RED, "▓▒░"), paint(BOLD, title));
+    let version = title.strip_prefix("berth ").unwrap_or(title);
+    let mut out = String::from("\n");
+    for (i, (mark, name)) in LOGO.iter().enumerate() {
+        out.push_str(&format!("  {}{name}", paint(RED, mark)));
+        if i + 1 == LOGO.len() {
+            out.push_str(&format!("  {}", paint(DIM, version)));
+        }
+        out.push('\n');
+    }
     for line in lines {
         let shown = match line.strip_prefix("  ") {
             Some(rest) if !rest.starts_with(' ') => {
