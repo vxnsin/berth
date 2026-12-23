@@ -156,7 +156,16 @@ impl<R: Runtime> Images<R> {
             Some(true) => (ImageState::Current, None),
             Some(false) => {
                 let tried = self.tried.lock().unwrap().get(&app.name) == Some(&digest);
-                let detail = tried.then(|| "the automatic update to this image failed".to_owned());
+                let runs = self.engine.jobs().iter().any(|j| {
+                    j.app == app.name && matches!(j.state, RunState::Queued | RunState::Running)
+                });
+                let detail = tried.then(|| {
+                    if runs {
+                        "the automatic update is running".to_owned()
+                    } else {
+                        "the automatic update to this image failed".to_owned()
+                    }
+                });
                 (ImageState::Available, detail)
             }
         }

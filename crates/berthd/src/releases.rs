@@ -133,6 +133,7 @@ impl Store {
     }
 
     /// Makes the running app the live release, under its old number if it ran before.
+    /// Does nothing for an app that was deleted while its deploy ran.
     pub fn record_release(&self, app: &App, image_id: Option<&str>) -> rusqlite::Result<()> {
         let known = self.releases(&app.name)?;
         let same = known
@@ -140,6 +141,14 @@ impl Store {
             .position(|r| same_settings(&r.config, app) && r.image_id.as_deref() == image_id);
         let ts = now();
         let conn = self.conn.lock().unwrap();
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM apps WHERE name = ?1)",
+            [&app.name],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(());
+        }
         match same {
             Some(i) => conn.execute(
                 "UPDATE releases SET config = ?3, live_at = ?4,
@@ -204,6 +213,9 @@ mod tests {
     fn a_version_keeps_its_number_when_it_comes_back() {
         let s = Store::memory();
         s.record_release(&app("a"), Some("1")).unwrap();
+        assert!(s.releases("web").unwrap().is_empty(), "the app is gone");
+        s.upsert(&app("a")).unwrap();
+        s.record_release(&app("a"), Some("1")).unwrap();
         s.record_release(&app("b"), Some("2")).unwrap();
         let mut again = app("a");
         again.host_port = Some(20005);
@@ -224,6 +236,7 @@ mod tests {
     #[test]
     fn only_the_last_ones_are_kept() {
         let s = Store::memory();
+        s.upsert(&app("a")).unwrap();
         for i in 0..13 {
             s.record_release(&app(&format!("a:{i}")), None).unwrap();
         }
