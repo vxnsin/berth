@@ -1,3 +1,7 @@
+//! Packs build contexts for Docker.
+
+pub mod archive;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +14,13 @@ pub struct Packed {
     pub tar: Vec<u8>,
     pub files: usize,
     pub bytes: u64,
+}
+
+fn too_big() -> String {
+    format!(
+        "the build context is over {} MiB; add big folders to .dockerignore",
+        MAX_BYTES >> 20
+    )
 }
 
 struct Rule {
@@ -30,6 +41,10 @@ impl Ignore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(format!(".dockerignore: {e}")),
         };
+        Ignore::parse(&text)
+    }
+
+    fn parse(text: &str) -> Result<Ignore, String> {
         let mut rules = Vec::new();
         for line in text.lines() {
             let line = line.trim();
@@ -138,10 +153,7 @@ pub fn pack_with(
         let meta = fs::metadata(path).map_err(|e| format!("{rel}: {e}"))?;
         bytes += meta.len();
         if bytes > MAX_BYTES {
-            return Err(format!(
-                "the build context is over {} MiB; add big folders to .dockerignore",
-                MAX_BYTES >> 20
-            ));
+            return Err(too_big());
         }
         let mut header = tar::Header::new_gnu();
         header.set_metadata_in_mode(&meta, tar::HeaderMode::Deterministic);

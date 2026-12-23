@@ -28,6 +28,7 @@ enum Kind {
     Zone,
     Token,
     User,
+    Source,
     File,
     Words(&'static [&'static str]),
 }
@@ -133,6 +134,22 @@ static ROOT: Cmd = cmd("berth", "", &[])
         cmd("lan", "open to the local network", &[]).subs(&[
             cmd("on", "open", &[]).flags(&[("--name", "like berth for berth.local", Text)]),
             cmd("off", "close", &[]),
+        ]),
+        cmd("git", "projects from GitHub", &[]).subs(&[
+            cmd("ls", "connected repositories", &[]),
+            cmd("connect", "deploy a repository on every push", &[Text]).flags(&[
+                ("--branch", "instead of the default branch", Text),
+                ("--folder", "where its berth.yml is", Text),
+                (
+                    "--replace",
+                    "take other settings than the running ones",
+                    None,
+                ),
+            ]),
+            cmd("deploy", "deploy the newest commit now", &[Source]),
+            cmd("disconnect", "stop following the repository", &[Source]),
+            cmd("login", "save a GitHub token", &[]),
+            cmd("logout", "delete the token", &[]),
         ]),
         cmd("images", "newer images of apps", &[]).subs(&[
             cmd("check", "ask the registries now", &[]),
@@ -318,6 +335,12 @@ fn from_berthd(client: &Client, kind: Kind, args: &[&str]) -> Vec<Item> {
             let zones = dns["zones"].as_array().into_iter().flatten();
             zones
                 .map(|z| (text(z, "zone").to_owned(), String::new()))
+                .collect()
+        }
+        Source => {
+            let git: Value = client.get("/api/git").unwrap_or_default();
+            let all = git["projects"].as_array().into_iter().flatten();
+            all.map(|s| (text(s, "project").to_owned(), text(s, "repo").to_owned()))
                 .collect()
         }
         Token => list("/api/tokens")

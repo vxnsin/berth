@@ -173,6 +173,8 @@ async fn down(
 ) -> Result<Response, Failure> {
     p.require(Perm::Delete)?;
     let jobs = ctx.engine.down_project(&name, q.volumes)?;
+    // The next push would bring it back.
+    ctx.git.disconnect(&name)?;
     let detail = if q.volumes {
         "volume removal requested"
     } else {

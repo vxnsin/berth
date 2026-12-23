@@ -213,6 +213,23 @@ A folder with a compose.yml or werft.yml needs no berth.yml: `berth up` translat
 
 [docs/berth-yml.md](docs/berth-yml.md) describes every field and how compose and werft fields map, and [examples/hello](examples/hello) is a small project to try. `berth validate` checks a file and names the line of each mistake. Editors with the YAML language server read [schema/berth.schema.json](schema/berth.schema.json) for completion.
 
+### Deploy on every push
+
+```console
+$ berth git connect you/shop
+  connected  shop from you/shop                 ok
+```
+
+berth downloads the repository from GitHub, builds it like `berth up` and runs it. Then it looks at the branch every minute and deploys new commits. It only asks and never gets called, so this works at home behind a router, without an open port or a webhook. The project page in the dashboard has the same under "github", and a new project can start there as well.
+
+A private repository needs a token. `berth git login` asks for a [fine-grained token](https://github.com/settings/personal-access-tokens/new) with `Contents: Read-only` for the repositories berth should read. It is stored encrypted and goes to GitHub only.
+
+The repository needs a `berth.yml`, at the top or in `--folder <folder>`, and `--branch <branch>` picks another branch than the default. If a project of that name runs with other settings, for example a domain you only set on the server, berth lists them and changes nothing. Push them first, or accept the ones from the repository with `--replace`. Submodules and Git LFS files are not part of the download.
+
+A commit that does not build leaves the running version alone, and `berth git` and the dashboard show why. berth tries it again only when you ask with `berth git deploy shop`. After a deploy that you regret, push a revert: `berth rollback` works too, until the next push. `berth git disconnect shop` and `berth down shop` end it.
+
+Whoever can push to the branch decides what runs on your machine, so connecting needs an admin.
+
 ## Names instead of ports
 
 `berthd` has a built-in proxy. An app deployed as `blog` opens at `http://blog.localhost`, the project `notes` at `http://notes.localhost` and the dashboard at `http://berth.localhost`. Browsers resolve `*.localhost` on their own, so this works without DNS or a hosts file. When port 80 is taken or needs root, the proxy uses 7080 and the addresses carry that port. `berth ls` and the dashboard show the exact address, and the direct one on `127.0.0.1:<host port>` keeps working.
@@ -326,6 +343,7 @@ The audit log records sign-ins, failed sign-ins, builds, deploys, `berth up` and
 | `berth lan` | whether the local network reaches the dashboard and apps. `on` opens it (`--name <name>` for another name than berth.local), `off` closes it |
 | `berth tui` | watch and control apps in the terminal |
 | `berth completions install [shell]` | complete commands and names with Tab |
+| `berth git` | projects that deploy from GitHub. `connect <owner/repo>` with `--branch <b>`, `--folder <f>` and `--replace`, `deploy <project>` for the newest commit now, `disconnect <project>`, `login` asks for a token or takes `BERTH_GITHUB_TOKEN`, `logout` deletes it |
 | `berth images` | which apps have a newer image. `check` asks the registries now, `update <app>` or `update --all` installs, `auto <app> on` or `off` switches automatic updates |
 | `berth ports` | whether the internet reaches the ports that should be public, and what to forward in the router. `check` looks again |
 | `berth domains` | domains with their app, certificate and what they resolve to. `retry <domain>` does not wait for the next attempt after a failure |
@@ -374,6 +392,7 @@ berthd --listen 127.0.0.1:7070 --edge 127.0.0.1:80 --data /path/to/data
 | `--acme-directory <url>` | `BERTH_ACME_DIRECTORY` | Let's Encrypt; any CA that speaks ACME with HTTP-01 works |
 | `--acme-ca-root <file>` | `BERTH_ACME_CA_ROOT` | system roots; PEM file for a private CA |
 | `--data <dir>` | `BERTH_DATA` | `~/.local/share/berth`, `~/Library/Application Support/berth` on macOS, `%LOCALAPPDATA%\berth` on Windows |
+| | `BERTH_GIT_CHECK` | `60`, seconds between looks at connected repositories; `off` leaves it to `berth git deploy` |
 | | `BERTH_IMAGE_CHECK` | `off` stops the regular look for newer images, and automatic updates with it |
 | | `BERTH_IP_SERVICE` | `https://api.ipify.org`; answers with the public IPv4 for `berth dns address auto` |
 | | `BERTH_PORT_CHECK` | `off` stops the check of public ports from outside; a URL replaces `https://ifconfig.co/port` with a service that answers the same way |
@@ -412,6 +431,9 @@ Every route except `/api/health`, `/api/auth/*` and the invite lookup needs eith
 | `GET` | `/api/domains` | domains with DNS addresses, certificate state, end date and last error |
 | `POST` | `/api/domains/{domain}/retry` | try again now instead of waiting after a failure |
 | `POST` | `/api/domains/{domain}/replace` | `{"conflict"}`, the text `/api/domains` showed: replace the record that is in the way (admins) |
+| `GET`, `POST` | `/api/git` | connected repositories; `{"repo", "branch", "folder", "replace"}` connects one and deploys it (admins) |
+| `POST`, `DELETE` | `/api/git/{project}/deploy`, `/api/git/{project}` | deploy the newest commit, and disconnect (admins) |
+| `PUT`, `DELETE` | `/api/git/token` | `{"token"}` saves a GitHub token, `DELETE` removes it (admins) |
 | `GET` | `/api/images` | images of apps and whether the registry has a newer one; `POST /api/images/check` asks again |
 | `POST` | `/api/apps/{name}/update` | install the newer image; answers `202` with a job, `409` when there is none |
 | `PUT` | `/api/apps/{name}/auto-update` | `{"on"}` switches automatic updates |

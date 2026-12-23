@@ -4,6 +4,7 @@ import { useMe } from "../auth";
 import { Link, navigate } from "../router";
 import { Box, Status, ago } from "../ui";
 import { Feedback, useAction } from "./Account";
+import { GitBox } from "./Git";
 import { Unlock, useShown } from "./Unlock";
 
 function Secrets({ project, wanted }: { project: string; wanted: string[] }) {
@@ -96,6 +97,8 @@ function Secrets({ project, wanted }: { project: string; wanted: string[] }) {
 export function ProjectDetail({ name }: { name: string }) {
   const { can } = useMe();
   const project = useLive(() => api.project(name), 5_000);
+  const git = useLive(api.git, 15_000);
+  const coming = git.data?.projects.some((s) => s.project === name);
   const [confirm, setConfirm] = useState(false);
   const [volumes, setVolumes] = useState(false);
   const a = useAction();
@@ -131,7 +134,8 @@ export function ProjectDetail({ name }: { name: string }) {
         )}
       </section>
 
-      {project.error && !p && <div className="r">{project.error}</div>}
+      {project.error && !p && git.data && (coming ? <p className="d">nothing deployed yet</p> : <div className="r pad0">{project.error}</div>)}
+      {!p && <GitBox project={name} />}
 
       {p && (
         <>
@@ -200,6 +204,8 @@ export function ProjectDetail({ name }: { name: string }) {
               </tbody>
             </table>
           </Box>
+
+          <GitBox project={name} />
 
           <div className="grid2">
             <Secrets project={name} wanted={wanted} />

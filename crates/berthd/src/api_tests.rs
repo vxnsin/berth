@@ -32,6 +32,7 @@ fn app_from(peer: [u8; 4]) -> Router {
         crate::vault::Vault::ephemeral(),
     ));
     let ctx = Arc::new(Ctx {
+        git: crate::git::tests::open(&engine, &store),
         images: Arc::new(crate::images::Images::new(engine.clone(), store.clone())),
         engine,
         started: Instant::now(),

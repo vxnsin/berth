@@ -215,6 +215,19 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
   return data as T;
 }
 
+export interface GitSource {
+  project: string;
+  repo: string;
+  branch: string;
+  folder: string;
+  commit: string | null;
+  deployed_at: number | null;
+  error: string | null;
+  step: string | null;
+  jobs: number[];
+  warning: string | null;
+}
+
 export const api = {
   health: () => call<Health>("GET", "/api/health"),
   apps: () => call<App[]>("GET", "/api/apps"),
@@ -241,6 +254,12 @@ export const api = {
   updateImage: (name: string) => call<{ job: number }>("POST", `/api/apps/${encodeURIComponent(name)}/update`),
   setAutoUpdate: (name: string, on: boolean) =>
     call<null>("PUT", `/api/apps/${encodeURIComponent(name)}/auto-update`, { on }),
+  git: () => call<{ on: boolean; token: boolean; projects: GitSource[] }>("GET", "/api/git"),
+  gitConnect: (b: { repo: string; branch?: string; folder: string; replace: boolean }) => call<{ project: string }>("POST", "/api/git", b),
+  gitDeploy: (project: string) => call<null>("POST", `/api/git/${encodeURIComponent(project)}/deploy`),
+  gitDisconnect: (project: string) => call<null>("DELETE", `/api/git/${encodeURIComponent(project)}`),
+  gitLogin: (token: string) => call<{ login: string }>("PUT", "/api/git/token", { token }),
+  gitLogout: () => call<null>("DELETE", "/api/git/token"),
   ports: () => call<{ on: boolean; ports: PortCheck[] }>("GET", "/api/ports"),
   checkPorts: () => call<unknown>("POST", "/api/ports/check"),
   update: () => call<Update>("GET", "/api/update"),

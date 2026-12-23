@@ -164,7 +164,7 @@ pub fn up(client: &Client, args: &[String]) -> Out {
             &format!("packing {app}"),
             std::time::Duration::from_millis(300),
         );
-        let packed = crate::context::pack_with(&dir, build.dockerfile(), &generated);
+        let packed = berth_context::pack_with(&dir, build.dockerfile(), &generated);
         drop(busy);
         let packed = packed.map_err(Fail)?;
         row(

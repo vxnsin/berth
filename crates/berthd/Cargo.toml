@@ -7,14 +7,19 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[dev-dependencies]
+tar = { version = "0.4", default-features = false }
+
 [dependencies]
 argon2 = { version = "0.5", features = ["std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 axum = "0.8"
 base64 = "0.22"
+berth-context = { path = "../context" }
 berth-runtime = { path = "../runtime" }
 berth-spec = { path = "../spec" }
 chacha20poly1305 = "0.10"
+flate2 = "1"
 futures-util = "0.3"
 hmac = "0.12"
 hyper = "1"

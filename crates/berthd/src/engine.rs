@@ -165,7 +165,7 @@ impl Task {
 
 pub struct Engine<R: Runtime> {
     pub runtime: R,
-    store: Store,
+    pub store: Store,
     vault: Vault,
     jobs: Mutex<VecDeque<Job>>,
     next_job: AtomicU64,
@@ -527,7 +527,7 @@ impl<R: Runtime> Engine<R> {
         }
     }
 
-    fn is_busy(&self, project: Option<&str>) -> bool {
+    pub fn is_busy(&self, project: Option<&str>) -> bool {
         project.is_some_and(|p| self.busy.lock().unwrap().contains_key(p))
     }
 
@@ -1146,6 +1146,29 @@ impl<R: Runtime> Engine<R> {
             .join("\n")
     }
 
+    /// Fails when a secret the file names has no value.
+    pub fn has_secrets(&self, name: &str, file: &BerthFile) -> Result<(), EngineError> {
+        let revs = self.store.secret_revs(name)?;
+        let missing: BTreeSet<&str> = file
+            .services
+            .values()
+            .flat_map(|s| s.secrets.iter().chain(s.login.values()))
+            .filter(|k| !revs.contains_key(*k))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            let cmds: Vec<String> = missing
+                .iter()
+                .map(|k| format!("  berth secrets set {name} {k}"))
+                .collect();
+            return Err(EngineError::BadRequest(format!(
+                "set these secrets first:\n{}",
+                cmds.join("\n")
+            )));
+        }
+        Ok(())
+    }
+
     /// Makes the apps of a project match its berth.yml and deploys them in dependency order.
     pub fn apply_project(
         self: &Arc<Self>,
@@ -1172,24 +1195,7 @@ impl<R: Runtime> Engine<R> {
             .collect();
 
         let busy = self.mark_busy(name);
-        let revs = self.store.secret_revs(name)?;
-        let missing: BTreeSet<&str> = file
-            .services
-            .values()
-            .flat_map(|s| s.secrets.iter().chain(s.login.values()))
-            .filter(|k| !revs.contains_key(*k))
-            .map(String::as_str)
-            .collect();
-        if !missing.is_empty() {
-            let cmds: Vec<String> = missing
-                .iter()
-                .map(|k| format!("  berth secrets set {name} {k}"))
-                .collect();
-            return Err(EngineError::BadRequest(format!(
-                "set these secrets first:\n{}",
-                cmds.join("\n")
-            )));
-        }
+        self.has_secrets(name, &file)?;
 
         let others: Vec<App> = self
             .store
@@ -2244,14 +2250,14 @@ fn view(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::edge::Reach;
     use crate::images::{ImageState, Images};
     use berth_runtime::{LogStreamBox, RuntimeInfo};
 
     #[derive(Default)]
-    struct Fake {
+    pub struct Fake {
         containers: Mutex<Vec<(ContainerInfo, ContainerSpec)>>,
         pulls: Mutex<Vec<String>>,
         images: Mutex<BTreeSet<String>>,
@@ -2459,7 +2465,7 @@ mod tests {
         }
     }
 
-    fn engine() -> Arc<Engine<Fake>> {
+    pub fn engine() -> Arc<Engine<Fake>> {
         Arc::new(Engine::new(Fake::default(), Store::memory(), Vault::ephemeral()).without_settle())
     }
 

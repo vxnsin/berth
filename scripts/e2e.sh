@@ -43,7 +43,18 @@ node -e 'require("http").createServer((q, r) => {
 }).listen(18191, "127.0.0.1")' &
 outside=$!
 
+# Stands in for GitHub with a private repository.
+hub="$BERTH_DATA/hub"
+git init -q -b main "$hub"
+node scripts/fake-github.mjs 18192 "$hub" e2e-token &
+github=$!
+export BERTH_GITHUB_URL=http://127.0.0.1:18192
+export BERTH_GIT_CHECK=2
+
 cleanup() {
+  kill "$github" 2>/dev/null || true
+  docker rm -f berth-pushed-web berth-pushed-web_next >/dev/null 2>&1 || true
+  docker network rm berth-pushed >/dev/null 2>&1 || true
   kill "$outside" 2>/dev/null || true
   docker rm -f berth-public-web >/dev/null 2>&1 || true
   docker network rm berth-public >/dev/null 2>&1 || true
@@ -245,6 +256,43 @@ grep -q berthd <<<"$updates" || fail "the automatic update is not in the audit l
 docker rm -f e2e-registry >/dev/null
 
 [ -z "$(docker images -q 'berth-release/moving')" ] || fail "images of a deleted app are kept"
+
+say "a push to GitHub builds and deploys the project"
+push() {
+  mkdir -p "$hub/app/site"
+  printf 'schema: 1\nname: pushed\nservices:\n  web:\n    build: ./site\n    port: 80\n    secrets: [WHOAMI_NAME]\n' >"$hub/app/berth.yml"
+  printf 'FROM %s\nLABEL push=%s\n' "$1" "$2" >"$hub/app/site/Dockerfile"
+  git -C "$hub" add -A
+  git -C "$hub" -c user.name=e2e -c user.email=e2e@e2e.test commit -qm "$2"
+}
+running() { docker inspect -f '{{index .Config.Labels "push"}}' berth-pushed-web 2>/dev/null || true; }
+push traefik/whoami one
+out=$("$berth" git connect e2e/shop --folder app 2>&1) && fail "a private repository was read without a token"
+grep -q "berth git login" <<<"$out" || fail "no hint at the token: $out"
+if BERTH_GITHUB_TOKEN=wrong "$berth" git login; then fail "a wrong token was saved"; fi
+BERTH_GITHUB_TOKEN=e2e-token "$berth" git login
+out=$("$berth" git connect e2e/shop --folder app 2>&1) && fail "deployed without the secret"
+grep -q "berth secrets set pushed WHOAMI_NAME" <<<"$out" || fail "the missing secret is not named: $out"
+"$berth" secrets set pushed WHOAMI_NAME --value from-github
+"$berth" git connect e2e/shop --folder app
+via pushed.localhost / | grep -q "Name: from-github" || fail "the project from GitHub does not answer"
+[ "$(running)" = one ] || fail "not the first push: $(running)"
+push traefik/whoami two
+for _ in $(seq 1 60); do [ "$(running)" = two ] && break; sleep 1; done
+[ "$(running)" = two ] || { "$berth" git; fail "the push did not deploy"; }
+push berth-e2e/does-not-exist:1 three
+for _ in $(seq 1 60); do list=$("$berth" git); grep -q "failed" <<<"$list" && break; sleep 1; done
+echo "$list"
+grep -Eq '^pushed .* failed$' <<<"$list" || fail "the broken push is not shown"
+[ "$(running)" = two ] || fail "the broken push took the project down"
+if "$berth" git deploy pushed; then fail "the broken commit deployed"; fi
+push traefik/whoami four
+"$berth" git deploy pushed || true
+for _ in $(seq 1 60); do [ "$(running)" = four ] && break; sleep 1; done
+[ "$(running)" = four ] || fail "the fixed push did not deploy"
+"$berth" down pushed
+sleep 5
+[ -z "$(docker ps -aq --filter name=berth-pushed)" ] || fail "the project came back after down"
 
 say "rm removes everything"
 "$berth" rm web

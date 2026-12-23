@@ -14,8 +14,8 @@ mod account;
 mod client;
 mod complete;
 mod config;
-mod context;
 mod dns;
+mod git;
 mod images;
 mod import;
 mod ports;
@@ -162,6 +162,7 @@ fn main() -> ExitCode {
         Some("domains") => domains(&client, &rest),
         Some("ports") => ports::ports(&client, &rest),
         Some("images") => images::images(&client, &rest),
+        Some("git") => git::git(&client, &rest),
         Some("dns") => dns::dns(&client, &rest),
         Some("update") => update::update(&client, &rest),
         Some("lan") => lan(&client, &rest),
@@ -212,6 +213,8 @@ fn usage() -> String {
            down <project> [--volumes]   remove a project's apps, and its volumes if asked\n  \
            secrets <project>            list secret names; set <project> <KEY>, rm <project> <KEY>\n  \
            lan [on|off] [--name <name>] open dashboard and apps to the local network as berth.local\n  \
+           git [connect <owner/repo>]   deploy a project from GitHub on every push:\n               \
+           deploy|disconnect <project>, login, logout\n  \
            images [check]               which apps have a newer image in their registry:\n               \
            update <app>|--all, auto <app> on|off\n  \
            ports [check]                whether the internet reaches the ports it should\n  \

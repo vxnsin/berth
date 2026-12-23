@@ -62,18 +62,34 @@ pub async fn redirect(http: &Http, url: &str, time: Duration) -> Result<String, 
 
 /// Loads a file and follows redirects, but never from HTTPS to HTTP.
 pub async fn get(http: &Http, url: &str, limit: usize, time: Duration) -> Result<Vec<u8>, String> {
+    get_as(http, url, None, limit, time)
+        .await
+        .map_err(|(_, e)| e)
+}
+
+/// Like `get`, with credentials for the first host only. An error carries the HTTP status.
+pub async fn get_as(
+    http: &Http,
+    url: &str,
+    auth: Option<&str>,
+    limit: usize,
+    time: Duration,
+) -> Result<Vec<u8>, (u16, String)> {
+    let plain = |e: String| (0, e);
     let load = async {
-        let mut url: Uri = url.parse().map_err(|e| format!("{url}: {e}"))?;
+        let mut url: Uri = url.parse().map_err(|e| plain(format!("{url}: {e}")))?;
+        let first = url.authority().cloned();
         for _ in 0..5 {
             let host = url.host().unwrap_or_default().to_owned();
-            let req = Request::get(url.clone())
-                .header(header::USER_AGENT, "berth")
-                .body(Body::empty())
-                .map_err(|e| e.to_string())?;
+            let mut req = Request::get(url.clone()).header(header::USER_AGENT, "berth");
+            if let Some(a) = auth.filter(|_| url.authority() == first.as_ref()) {
+                req = req.header(header::AUTHORIZATION, a);
+            }
+            let req = req.body(Body::empty()).map_err(|e| plain(e.to_string()))?;
             let res = http
                 .request(req)
                 .await
-                .map_err(|e| format!("{host} is not reachable: {}", causes(&e)))?;
+                .map_err(|e| plain(format!("{host} is not reachable: {}", causes(&e))))?;
             let status = res.status();
             if status.is_redirection() {
                 let to: Uri = res
@@ -82,28 +98,25 @@ pub async fn get(http: &Http, url: &str, limit: usize, time: Duration) -> Result
                     .and_then(|l| l.to_str().ok())
                     .and_then(|l| l.parse().ok())
                     .filter(|to: &Uri| to.host().is_some())
-                    .ok_or_else(|| format!("{host} sent a redirect to nowhere"))?;
+                    .ok_or_else(|| plain(format!("{host} sent a redirect to nowhere")))?;
                 if url.scheme_str() == Some("https") && to.scheme_str() != Some("https") {
-                    return Err(format!("{host} redirects to an unencrypted address"));
+                    return Err(plain(format!("{host} redirects to an unencrypted address")));
                 }
                 url = to;
                 continue;
             }
             if status != StatusCode::OK {
-                return Err(format!(
-                    "{host} answered {} for {}",
-                    status.as_u16(),
-                    url.path()
-                ));
+                let e = format!("{host} answered {} for {}", status.as_u16(), url.path());
+                return Err((status.as_u16(), e));
             }
             return axum::body::to_bytes(Body::new(res.into_body()), limit)
                 .await
                 .map(|b| b.to_vec())
-                .map_err(|e| format!("the download from {host} broke off: {e}"));
+                .map_err(|e| plain(format!("the download from {host} broke off: {e}")));
         }
-        Err("too many redirects".to_owned())
+        Err(plain("too many redirects".to_owned()))
     };
     tokio::time::timeout(time, load)
         .await
-        .unwrap_or_else(|_| Err("the download took too long".into()))
+        .unwrap_or_else(|_| Err(plain("the download took too long".into())))
 }

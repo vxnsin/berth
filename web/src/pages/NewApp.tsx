@@ -1,7 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api, useLive, type AppInput } from "../api";
+import { useMe } from "../auth";
 import { Link, navigate } from "../router";
 import { Box } from "../ui";
+import { FromGit } from "./Git";
 import { Unlock } from "./Unlock";
 
 function parseEnv(text: string): Record<string, string> | string {
@@ -17,6 +19,7 @@ function parseEnv(text: string): Record<string, string> | string {
 }
 
 export function NewApp({ from }: { from: string | null }) {
+  const { can } = useMe();
   const [name, setName] = useState("");
   const [image, setImage] = useState("");
   const [port, setPort] = useState("");
@@ -170,6 +173,8 @@ export function NewApp({ from }: { from: string | null }) {
           </div>
         </form>
       </Box>
+
+      {!from && can("admin") && <FromGit />}
     </>
   );
 }

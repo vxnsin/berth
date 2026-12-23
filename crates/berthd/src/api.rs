@@ -19,6 +19,7 @@ use crate::auth::{MaybePrincipal, Perm, Principal, Throttle};
 use crate::certs::Certs;
 use crate::dns::{Dns, DnsView};
 use crate::engine::{AppInput, Engine, EngineError, Event, RunState};
+use crate::git::Git;
 use crate::images::{Images, ImagesView};
 use crate::lan::{Lan, LanView};
 use crate::outside::{Outside, OutsideView};
@@ -35,6 +36,7 @@ pub struct Ctx {
     pub updater: Arc<Updater>,
     pub outside: Arc<Outside>,
     pub images: Arc<Images<Docker>>,
+    pub git: Arc<Git<Docker>>,
     pub lan: Arc<Lan>,
     pub throttle: Throttle,
 }
@@ -104,6 +106,7 @@ pub fn router(ctx: Arc<Ctx>) -> Router {
         .route("/api/events", get(events))
         .merge(crate::account_api::routes())
         .merge(crate::projects_api::routes())
+        .merge(crate::git_api::routes())
         .route(
             "/api/{*rest}",
             get(not_found)
@@ -226,7 +229,7 @@ async fn retry_domain(
 
 pub type Input<T> = Result<Json<T>, axum::extract::rejection::JsonRejection>;
 
-fn input<T>(body: Input<T>) -> Result<T, Failure> {
+pub fn input<T>(body: Input<T>) -> Result<T, Failure> {
     body.map(|Json(v)| v)
         .map_err(|e| Failure(StatusCode::BAD_REQUEST, e.body_text()))
 }
