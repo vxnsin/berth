@@ -18,6 +18,8 @@ const SERVICE: &str = "https://ifconfig.co/port";
 /// The service allows one automated request per minute.
 const PAUSE: Duration = Duration::from_secs(61);
 const TICK: Duration = Duration::from_secs(5);
+/// A container that just started may need this long to listen; longer than TICK.
+const STARTING: i64 = 10;
 const OPEN_AGAIN: i64 = 24 * 3600;
 const CLOSED_AGAIN: i64 = 30 * 60;
 const FAILED_AGAIN: i64 = 10 * 60;
@@ -93,6 +95,10 @@ impl Found {
             Seen::Local => 0,
         };
         t - self.at >= wait
+    }
+
+    fn starting(&self, t: i64) -> bool {
+        self.seen == Seen::Local && t - self.at < STARTING
     }
 }
 
@@ -277,7 +283,10 @@ impl Outside {
                 port,
                 proto,
                 apps: w.apps,
-                checking: on && (asked || state == PortState::Waiting),
+                checking: on
+                    && (asked
+                        || state == PortState::Waiting
+                        || found.is_some_and(|f| f.starting(now()))),
                 state,
                 detail,
                 checked_at: found.filter(|f| f.seen != Seen::Local).map(|f| f.at),
@@ -334,8 +343,9 @@ impl Outside {
                 let mut s = self.state.lock().unwrap();
                 if !up {
                     s.asked.remove(&key);
-                    let at = now();
                     let seen = Seen::Local;
+                    let since = s.found.get(&key).filter(|f| f.seen == seen).map(|f| f.at);
+                    let at = since.unwrap_or_else(now);
                     s.found.insert(key, Found { seen, at });
                     continue;
                 }
@@ -482,5 +492,14 @@ pub mod tests {
         drop(app_port);
         o.pass().await.unwrap();
         assert_eq!(state(&o).state, PortState::Local);
+        assert!(state(&o).checking, "it may still be starting");
+        o.state
+            .lock()
+            .unwrap()
+            .found
+            .values_mut()
+            .for_each(|f| f.at -= STARTING);
+        o.pass().await.unwrap();
+        assert!(!state(&o).checking, "nothing listens for longer now");
     }
 }
